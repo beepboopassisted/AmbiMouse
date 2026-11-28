@@ -13,6 +13,8 @@ ID_LINK, ID_STARTUP, ID_ADVANCED, ID_START_MENU = 101, 102, 103, 104
 ID_FOLDER_LABEL, ID_FOLDER, ID_BROWSE, ID_DEFAULT, ID_APPLY, ID_FAST = 108, 109, 110, 111, 112, 113
 IN_BOX = (ID_FOLDER_LABEL, ID_FOLDER, ID_BROWSE, ID_DEFAULT, ID_APPLY, ID_FAST)
 IDOK, IDCANCEL, IDYES, IDNO = 1, 2, 6, 7
+ID_UPDATE = 114          # Check For Updates (bottom row, left; Close on its right): update_window
+UPDATE_W = 128
 WS_CHILD, WS_VISIBLE, WS_TABSTOP, WS_DISABLED = 0x40000000, 0x10000000, 0x00010000, 0x08000000
 WS_CAPTION, WS_SYSMENU, WS_EX_DLGMODALFRAME, WS_EX_CLIENTEDGE = 0x00C00000, 0x00080000, 0x1, 0x200
 BS_DEFPUSHBUTTON, BS_AUTOCHECKBOX = 0x1, 0x3
@@ -131,6 +133,7 @@ n._sig(ole32.CoTaskMemFree, None, ctypes.c_void_p)
 
 _actctx = None
 _icon_face = None
+_update = None   # update_window, once Check For Updates was clicked
 
 
 def _visual_styles():
@@ -264,8 +267,20 @@ class SettingsWindow:
 
     @classmethod
     def dialog_message(cls, msg):
+        upd = _update and _update.UpdateWindow.current   # (owned by Settings: only while Settings exists)
+        if upd is not None and upd.hwnd and u.IsDialogMessageW(upd.hwnd, ctypes.byref(msg)):
+            return True
         cur = cls.current
         return bool(cur is not None and cur.hwnd and u.IsDialogMessageW(cur.hwnd, ctypes.byref(msg)))
+
+    def check_for_updates(self, fetch=None, can_update=None):   # the update dialog (its modules load now)
+        global _update
+        from . import update_window
+        _update = update_window
+        try:
+            return update_window.UpdateWindow.show(self.icon, self.hwnd, fetch, can_update)
+        except OSError:
+            return None
 
     def __init__(self, icon=0, on_folder=None, on_fast=None):
         self.hwnd = None
@@ -276,6 +291,7 @@ class SettingsWindow:
         self.box_at = None
         self.on_folder = on_folder
         self.on_fast = on_fast
+        self.icon = icon   # (also the update dialog's)
         SettingsWindow.current = self   # (its messages are routed from creation on)
         hinst = k.GetModuleHandleW(None)
         if SettingsWindow._wndproc is None:
@@ -355,6 +371,9 @@ class SettingsWindow:
             self._add("BUTTON", "Machine-code Input (Faster && Experimental)", WS_TABSTOP | BS_AUTOCHECKBOX,
                       ID_FAST, left, s(fy + 54 + 28 + 10), right - left, s(FAST_H), font)
             self._check(ID_FAST, settings.get("FastInput"))
+            # Check For Updates (left) and Close (right) on the bottom row
+            self._add("BUTTON", "Check For Updates", WS_TABSTOP, ID_UPDATE,
+                      s(16), ch - s(14 + 28), s(UPDATE_W), s(28), font)
             self._add("BUTTON", "Close", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK,
                       cw - s(16 + 88), ch - s(14 + 28), s(88), s(28), font)
         finally:
@@ -409,6 +428,9 @@ class SettingsWindow:
         u.SetWindowPos(self.hwnd, None, wr.left, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE)
         u.SetWindowPos(self.controls[IDOK], None, cw - self.s(16 + 88), ch - self.s(14 + 28), 0, 0,
                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE)
+        if ID_UPDATE in self.controls:
+            u.SetWindowPos(self.controls[ID_UPDATE], None, self.s(16), ch - self.s(14 + 28), 0, 0,
+                           SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE)
         u.InvalidateRect(self.hwnd, None, True)
 
     # ---- Settings Folder ----
@@ -476,6 +498,8 @@ class SettingsWindow:
                     self._move_folder(self.folder_text())
             elif cid in (IDOK, IDCANCEL):
                 u.DestroyWindow(self.hwnd)
+            elif cid == ID_UPDATE and code == 0:
+                self.check_for_updates()
             elif cid == ID_FOLDER:
                 if code == EN_CHANGE:
                     self.update_folder_buttons()

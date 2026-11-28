@@ -23,6 +23,7 @@ WM_TRAY = n.WM_APP + 1
 WM_SEND = n.WM_APP + 2              # hook resolved events: sent from the window, not inside the hook
 WM_UNREACHABLE = n.WM_APP + 3       # the chosen settings folder can't be reached: told once after start
 WM_INPUT_FAILED = n.WM_APP + 4      # the hook or raw input couldn't be set up (wParam = error): told
+WM_TEST_COMMAND = n.WM_APP + 5      # test mode only: a menu command by ID (wParam), as if picked in the tray menu
 INPUT_FAILED_TEXT = "AmbiMouse can't swap buttons right now (error {0}). Open the menu to retry."
 UNREACHABLE_TEXT = "The settings folder can't be found:\n{0}\n\nThe default folder is used for now."
 EXPIRE_TIMER = 1
@@ -445,6 +446,11 @@ class TrayApp:
                 return 0
             elif msg == WM_UNREACHABLE:
                 self._box(UNREACHABLE_TEXT.format(datafolder.unreachable or ""))
+                return 0
+            elif msg == WM_TEST_COMMAND and datafolder.is_test_mode():
+                # a tray menu command by ID, posted by tests (no menu to click). Test mode only: otherwise any
+                # program could open Settings or quit the app
+                self._command(wparam, [])
                 return 0
             elif msg == WM_SEND:
                 send(self._take_outbox())
