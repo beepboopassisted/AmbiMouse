@@ -57,8 +57,8 @@ HELP_GLYPH = "\ue9ce"    # Unknown (a ? in a circle)
 HELP_W = 24
 FAST_TITLE = "Machine-code Input"
 FAST_HELP = ("With this on, AmbiMouse puts a few hundred bytes of x64 machine code in memory when it starts. "
-             "That code handles mouse moves without running any Python. Only clicks and scrolling "
-             "go on to AmbiMouse's Python code.\n\n"
+             "That code handles mouse moves, and scrolling that isn't reversed, without running any Python. "
+             "Only clicks and reversed scrolling go on to AmbiMouse's Python code.\n\n"
              "The result is about 30% less CPU while you move the mouse with a mouse swapped. Nothing changes while "
              "no mouse is swapped, because AmbiMouse doesn't watch the mouse then.\n\n"
              "It's experimental. If the machine code can't be set up, or Windows isn't 64-bit, AmbiMouse quietly "

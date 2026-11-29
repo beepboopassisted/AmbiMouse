@@ -246,15 +246,16 @@ def _q(f):
 
 
 GWLP_WNDPROC = -4
-FUNC_TABLE = 280   # RUNTIME_FUNCTION of the WndProc stub's frame, in the stub region
+FUNC_TABLE = 276   # RUNTIME_FUNCTION of the WndProc stub's frame, in the stub region
 
 
 def thunks(hook, proc, raw, size, last, nxt=None, get=None, dwp=None):
     # FastInput, x64 stubs so mouse moves never enter Python: HOOKPROC at 0 (55 bytes: messages other than the
-    # left/right buttons and the wheel go straight to CallNextHookEx(NULL, ...)), WNDPROC at 64 (206 bytes: a
-    # WM_INPUT move (no left/right button or wheel flag) whose hDevice is 0 or == *last goes straight to
-    # DefWindowProcW, read into raw/size); everything else jumps to hook / proc. Then the
-    # unwind data of the WndProc frame (sub rsp,0x48 at 84 .. its final jmp at 268), registered with
+    # left/right buttons and the wheel go straight to CallNextHookEx(NULL, ...); the wheel too while stub_wheel
+    # is off), WNDPROC at 64 (204 bytes: a WM_INPUT move (no left/right button flag: the wheel is a move to us)
+    # whose hDevice is 0 or == *last goes straight to DefWindowProcW, read into raw/size); everything else
+    # jumps to hook / proc. Then the
+    # unwind data of the WndProc frame (sub rsp,0x48 at 84 .. its final jmp at 266), registered with
     # RtlAddFunctionTable. Returns (HOOKPROC, WNDPROC, region for free_thunks); None = not x64 / failed
     import sys
     if sys.maxsize < 2 ** 32 or "AMD64" not in sys.version:
@@ -272,9 +273,9 @@ def thunks(hook, proc, raw, size, last, nxt=None, get=None, dwp=None):
         "8d82fffdffff 83f809 740a 83f804 7711 83f802 740c 48b8{0} ffe0 4d89c1 4989d0 89ca 31c9 48b8{1} ffe0 "
         "cccccccccccccccccc "
         "81faff000000 740c 48b8{2} ffe0 4883ec48 48894c2428 4889542430 4c89442438 4c894c2440 4c89c9 ba03000010 "
-        "49b8{3} 49b9{4} 41c70130000000 48c744242018000000 48b8{5} ffd0 49ba{3} 85c0 7438 83f8ff 7433 41833a00 "
-        "752d 6641f7421c0f04 7524 498b4208 4885c0 740f 49bb{6} 493b03 750c 48b8{7} eb0a 48b8{2} 488b4c2428 488b542430 4c8b442438 "
-        "4c8b4c2440 4883c448 ffe0 cccc 0104010004820000 54000000 0c010000 10010000".format(*map(_q, (
+        "49b8{3} 49b9{4} 41c70130000000 48c744242018000000 48b8{5} ffd0 49ba{3} 85c0 7436 83f8ff 7431 41833a00 "
+        "752b 41f6421c0f 7524 498b4208 4885c0 740f 49bb{6} 493b03 750c 48b8{7} eb0a 48b8{2} 488b4c2428 488b542430 4c8b442438 "
+        "4c8b4c2440 4883c448 ffe0 0104010004820000 54000000 0a010000 0c010000".format(*map(_q, (
             hook, nxt or user32.CallNextHookEx, proc, ctypes.pointer(raw), ctypes.pointer(size),
             get or user32.GetRawInputData, ctypes.pointer(last), dwp or user32.DefWindowProcW))))
     mem = k.VirtualAlloc(None, len(code), 0x3000, 0x04)   # (MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
@@ -288,6 +289,21 @@ def thunks(hook, proc, raw, size, last, nxt=None, get=None, dwp=None):
         return None
     k.FlushInstructionCache(-1, mem, len(code))
     return HOOKPROC(mem), WNDPROC(mem + 64), mem
+
+
+STUB_WHEEL_AT = 8   # the hook stub's `cmp eax, 9` immediate (WM_MOUSEWHEEL - 0x201); 0x7F never matches
+
+
+def stub_wheel(mem, on):
+    # the hook stub sends the wheel to Python (on) or straight on (off): its one byte rewritten, the page made
+    # writable only for that moment (never writable and executable at once). False = couldn't change it
+    old = w.DWORD()
+    if not kernel32.VirtualProtect(mem, 64, 0x04, ctypes.byref(old)):   # (PAGE_READWRITE)
+        return False
+    ctypes.c_ubyte.from_address(mem + STUB_WHEEL_AT).value = 0x09 if on else 0x7F
+    ok = kernel32.VirtualProtect(mem, 64, 0x20, ctypes.byref(old))      # (PAGE_EXECUTE_READ)
+    kernel32.FlushInstructionCache(-1, mem, 64)
+    return bool(ok)
 
 
 def free_thunks(mem):   # only once nothing can call the stubs (hook removed, window proc restored)

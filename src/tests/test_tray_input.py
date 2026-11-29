@@ -795,8 +795,30 @@ class ThunkTest(unittest.TestCase):
                 self.assertEqual(self.hook(code, wp, lp), 7)
                 self.assertEqual(self.take(), [("py", code, wp, lp)])
 
+    def test_hook_wheel_switch(self):
+        # stub_wheel: the wheel straight on (off) or to Python (on, as built); one byte, the page RX again after
+        lp = 0x123456789ABC
+        self.assertEqual(self.hook(0, n.WM_MOUSEWHEEL, lp), 7)
+        self.assertEqual(self.take(), [("py", 0, n.WM_MOUSEWHEEL, lp)])
+        self.assertTrue(n.stub_wheel(self.mem, False))
+        self.assertEqual(self.hook(0, n.WM_MOUSEWHEEL, lp), 9)
+        self.assertEqual(self.take(), [("next", None, 0, n.WM_MOUSEWHEEL, lp)])
+        self.assertEqual(self.hook(0, n.WM_LBUTTONDOWN, lp), 7)          # buttons still to Python
+        self.assertEqual(self.take(), [("py", 0, n.WM_LBUTTONDOWN, lp)])
+        mbi = (ctypes.c_byte * 48)()
+        k = ctypes.WinDLL("kernel32")
+        k.VirtualQuery.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        k.VirtualQuery(self.mem, mbi, 48)
+        self.assertEqual(int.from_bytes(bytes(mbi)[36:40], "little"), 0x20)   # PAGE_EXECUTE_READ again
+        self.assertTrue(n.stub_wheel(self.mem, True))
+        self.assertEqual(self.hook(0, n.WM_MOUSEWHEEL, lp), 7)
+        self.assertEqual(self.take(), [("py", 0, n.WM_MOUSEWHEEL, lp)])
+        with mock.patch.object(n.kernel32, "VirtualProtect", lambda *a: 0):
+            self.assertFalse(n.stub_wheel(self.mem, False))             # (couldn't: unchanged)
+        self.assertEqual(self.hook(0, n.WM_MOUSEWHEEL, lp), 7)
+
     def test_wndproc_known_move_skips_python(self):
-        for flags in (0, 0x10, 0x800, 0x10 | 0x20 | 0x800 | 0x100):   # (move, middle, side wheel, X2: no L/R/wheel)
+        for flags in (0, 0x10, 0x400, 0x10 | 0x400 | 0x800):   # (move, middle down, wheel: no L/R flag)
             self.got["flags"] = flags
             self.assertEqual(self.proc(0x77, n.WM_INPUT, 1, 0x4444), 11, flags)
             self.assertEqual(self.take(), [self.get_call(), ("dwp", 0x77, n.WM_INPUT, 1, 0x4444)], flags)
@@ -805,8 +827,7 @@ class ThunkTest(unittest.TestCase):
         self.assertEqual(self.proc(0x77, n.WM_CLOSE, 3, -2), 13)
         self.assertEqual(self.take(), [("proc", 0x77, n.WM_CLOSE, 3, -2)])
         cases = [{"h": 6}, {"flags": n.RI_MOUSE_LEFT_DOWN}, {"flags": n.RI_MOUSE_RIGHT_UP}, {"ret": 0},
-                 {"ret": 0xFFFFFFFF}, {"type": 1}, {"flags": n.RI_MOUSE_LEFT_UP | 0x400},
-                 {"flags": n.RI_MOUSE_WHEEL}, {"flags": n.RI_MOUSE_WHEEL | 0x10 | 0x800}]
+                 {"ret": 0xFFFFFFFF}, {"type": 1}, {"flags": n.RI_MOUSE_LEFT_UP | 0x400}]
         for change in cases:
             self.got.update(change)
             self.assertEqual(self.proc(0x77, n.WM_INPUT, 0, 0x4444), 13, change)
@@ -846,8 +867,8 @@ class ThunkTest(unittest.TestCase):
         return ctypes.c_uint64.from_address(ctx + 0xF8).value
 
     def test_wndproc_frame_unwinds(self):
-        for off, caller in ((0, 0x1111), (64, 0x1111), (84, 0x1111), (88, 0x2222), (164, 0x2222), (189, 0x2222),
-                            (207, 0x2222), (264, 0x2222), (268, 0x1111)):
+        for off, caller in ((0, 0x1111), (64, 0x1111), (84, 0x1111), (88, 0x2222), (164, 0x2222), (205, 0x2222),
+                            (262, 0x2222), (266, 0x1111)):
             self.assertEqual(self.unwind(self.mem + off), caller, off)   # (164: return address of GetRawInputData)
 
     def test_protect_failure_frees_the_memory(self):

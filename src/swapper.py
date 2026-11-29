@@ -24,15 +24,17 @@ class Swapper:
 
     @property
     def wheel_active(self):
-        return not self.paused and bool(self.inverted & self.scroll)
+        return not self.paused and not self.inverted.isdisjoint(self.scroll)
 
     def _holds(self, button):
         return any(h[1] == button for h in self.held)
 
     def hook(self, button, down, tick):
+        if button == WHEEL and not self.pending:
+            return self._wheel_now(down)
         self._prune(tick)
         e = self._take_early(button, down)
-        if not (self.pending or (self.wheel_active if button == WHEEL else self.active or self._holds(button))):
+        if not (self.pending or self.active or self._holds(button)):
             return False, []
         if e is None:
             self.pending.append((button, down, tick))
@@ -45,6 +47,15 @@ class Swapper:
         out += self._resolve(button, down, device)
         self._drop_gone()
         return True, out
+
+    def _wheel_now(self, delta):
+        # the wheel is decided at once, never held back: its mouse = the last one seen in raw input (its own
+        # wheel raw input counts like a move, so the mouse being used). Only a swapped mouse picked in Invert
+        # Scrolling is reversed (swallowed, sent reversed); every other wheel passes untouched
+        device = self.last_device
+        if not self.paused and device in self.scroll and device in self.inverted:
+            return True, [(WHEEL, -delta)]
+        return False, []
 
     def raw(self, device, button, down, tick=0, before=NOW):
         # before: the device seen before this WM_INPUT (one WM_INPUT can carry several buttons)
@@ -62,9 +73,11 @@ class Swapper:
                     out += self._resolve(button, down, before, True)
                 else:
                     out += self._resolve(button, down, device)
+                while self.pending and self.pending[0][0] == WHEEL:   # (a wheel behind it: by the mouse in use)
+                    out += self._resolve(WHEEL, self.pending.pop(0)[1], self.last_device, True)
                 self._drop_gone()
                 return out
-        if device is not None:             # hook not seen yet: it will match this
+        if device is not None and button != WHEEL:   # hook not seen yet: it will match this (a wheel never waits)
             self._prune(tick)
             self.early.append((button, down, device, tick, before))
         return []

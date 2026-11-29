@@ -40,7 +40,6 @@ HOOK_MSGS = {n.WM_LBUTTONDOWN: (LEFT, True), n.WM_LBUTTONUP: (LEFT, False),
              n.WM_RBUTTONDOWN: (RIGHT, True), n.WM_RBUTTONUP: (RIGHT, False), n.WM_MOUSEWHEEL: (WHEEL, None)}
 RAW_FLAGS = ((n.RI_MOUSE_LEFT_DOWN, LEFT, True), (n.RI_MOUSE_LEFT_UP, LEFT, False),
              (n.RI_MOUSE_RIGHT_DOWN, RIGHT, True), (n.RI_MOUSE_RIGHT_UP, RIGHT, False))
-RAW_BUTTONS = 0xF | n.RI_MOUSE_WHEEL   # raw input button flags handled (the rest are moves to us)
 RAW_SIZE = ctypes.sizeof(n.RAWINPUT)
 SEND_FLAGS = {(LEFT, True): n.MOUSEEVENTF_LEFTDOWN, (LEFT, False): n.MOUSEEVENTF_LEFTUP,
               (RIGHT, True): n.MOUSEEVENTF_RIGHTDOWN, (RIGHT, False): n.MOUSEEVENTF_RIGHTUP}
@@ -135,11 +134,14 @@ class TrayApp:
         self._rsize = w.UINT()
         self._rargs = (ctypes.byref(self._raw), ctypes.byref(self._rsize), ctypes.sizeof(n.RAWINPUTHEADER))
         self._wndproc = n.WNDPROC(self._on_message)
+        self._msgs = {k: v for k, v in HOOK_MSGS.items() if k != n.WM_MOUSEWHEEL}   # the hook's: the wheel only
+        # while it can be reversed (a swapped mouse picked, not paused; kept by _sync_input)
         self._on_hook = self._make_hook()
         self._hookproc = n.HOOKPROC(self._on_hook)
         self._py = self._hookproc, self._wndproc   # the Python callbacks (the FastInput stubs jump to them)
         self._fast = None            # FastInput: (HOOKPROC, WNDPROC, region) of the native stubs, built on first use
         self._fast_due = None        # FastInput switch asked while a click was in progress: made at the next idle point
+        self._stub_wheel = True      # the FastInput hook stub sends the wheel to Python (as built)
         # set before CreateWindowExW: the window gets messages while being created
         self.taskbar_created = n.user32.RegisterWindowMessageW("TaskbarCreated")
         self.hwnd = None
@@ -170,6 +172,14 @@ class TrayApp:
         busy = s.pending or s.held or self.outbox
         if self._fast_due is not None and not busy:
             self.set_fast(self._fast_due)
+        wheel = s.wheel_active
+        if wheel != (n.WM_MOUSEWHEEL in self._msgs):   # (the hook sees the wheel only while it can be reversed)
+            if wheel:
+                self._msgs[n.WM_MOUSEWHEEL] = HOOK_MSGS[n.WM_MOUSEWHEEL]
+            else:
+                del self._msgs[n.WM_MOUSEWHEEL]
+        if self._fast and self._stub_wheel != wheel:
+            self._set_stub_wheel(wheel)
         need = s.active or busy
         if need and not self.hook:
             rid = n.RAWINPUTDEVICE(1, 2, n.RIDEV_INPUTSINK | n.RIDEV_DEVNOTIFY, self.hwnd)
@@ -182,6 +192,15 @@ class TrayApp:
             n.user32.UnhookWindowsHookEx(self.hook)
             self.hook = None
             self._remove_raw()
+
+    def _set_stub_wheel(self, on):
+        # FastInput: the hook stub's wheel test (one byte; the page made writable only for that moment). Failing
+        # to turn it on would leave reversed scrolling to nothing: then the Python callbacks take over
+        if n.stub_wheel(self._fast[2], on):
+            self._stub_wheel = on
+        elif on:
+            self.set_fast(False)
+            settings.set("FastInput", False)
 
     def _hook_on(self):
         self.hook = n.user32.SetWindowsHookExW(n.WH_MOUSE_LL, self._hookproc, self.hinst, 0)
@@ -200,6 +219,9 @@ class TrayApp:
                 self._fast = n.thunks(*self._py, self._raw, self._rsize, self._lh) or False
             except Exception:
                 self._fast = False
+            self._stub_wheel = True
+            if self._fast and not self.swapper.wheel_active:
+                self._set_stub_wheel(False)
         fast = bool(on and self._fast)
         s = self.swapper
         if self.hook and (s.pending or s.held or self.outbox):
@@ -243,9 +265,10 @@ class TrayApp:
         self.swapper.early.clear()
 
     def _make_hook(self):
-        msgs, nxt, flags_at = HOOK_MSGS, n.user32.CallNextHookEx, ctypes.c_uint32.from_address
+        msgs, nxt, flags_at = self._msgs, n.user32.CallNextHookEx, ctypes.c_uint32.from_address
         data_at = ctypes.c_int32.from_address
         s, post, clock = self.swapper, n.user32.PostMessageW, time.monotonic
+        wheel_now = self.swapper._wheel_now
         injected = n.LLMHF_INJECTED | n.LLMHF_LOWER_IL_INJECTED
 
         def hook(code, wparam, lparam):
@@ -255,7 +278,10 @@ class TrayApp:
                         button, down = msgs[wparam]
                         if down is None:   # (the wheel: its delta, the high word of MSLLHOOKSTRUCT.mouseData)
                             down = data_at(lparam + 8).value >> 16
-                        swallow, out = s.hook(button, down, clock() * 1000.0)
+                            # decided at once (no clock needed) unless a click before it is still pending
+                            swallow, out = s.hook(button, down, clock() * 1000.0) if s.pending else wheel_now(down)
+                        else:
+                            swallow, out = s.hook(button, down, clock() * 1000.0)
                         if out:
                             self.outbox += out
                             post(self.hwnd, WM_SEND, 0, 0)
@@ -284,9 +310,9 @@ class TrayApp:
         if got == 0 or got == 0xFFFFFFFF or raw.header.dwType:   # (RIM_TYPEMOUSE = 0)
             return
         m = raw.mouse
-        flags = m.usButtonFlags & RAW_BUTTONS
+        flags = m.usButtonFlags & 0xF
         h = raw.header.hDevice
-        if not flags:
+        if not flags:   # (a move, or the wheel: its mouse is the last one seen, which decides the wheel)
             if h != self._last_h and m.ulExtraInformation != MARK:
                 if not h:   # (hDevice 0 = injected, never readable: the last handle stays; the stub skips it)
                     return
@@ -307,8 +333,6 @@ class TrayApp:
         for bit, button, down in RAW_FLAGS:
             if flags & bit:
                 out += s.raw(device, button, down, tick, before)
-        if flags & n.RI_MOUSE_WHEEL and (s.wheel_active or s.pending):   # (signed delta)
-            out += s.raw(device, WHEEL, ctypes.c_short(m.usButtonData).value, tick, before)
         send(out)
         if not s.active or self._fast_due is not None:
             self._sync_input()
@@ -430,6 +454,7 @@ class TrayApp:
         s = self.swapper
         s.scroll = (s.scroll | {dev}) if on else (s.scroll - {dev})
         settings.set("ScrollInverted", s.scroll)
+        self._sync_input()
         return dev in s.scroll
 
     def _toggle_mouse(self, dev):

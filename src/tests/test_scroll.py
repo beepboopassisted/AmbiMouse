@@ -18,13 +18,14 @@ A, B = "HID\\MOUSE_A\\1", "HID\\MOUSE_B\\1"
 
 
 def wheel(s, device, delta, t=0, raw_first=False):
-    """One notch: hook then raw input (or raw first); what gets sent (None = passed through)."""
+    """One notch: hook then its raw input (or raw first); what gets sent (None = passed through). The tray hands
+    a wheel's raw input over as a move (its mouse = the one in use); the hook decides at once, never waiting."""
     if raw_first:
-        early = s.raw(device, WHEEL, delta, t)
-        swallow, now = s.hook(WHEEL, delta, t)
-        return early + now if swallow else [None]
+        s.moved(device)
     swallow, now = s.hook(WHEEL, delta, t)
-    return now + s.raw(device, WHEEL, delta, t) if swallow else [None]
+    if not raw_first:
+        s.moved(device)
+    return now if swallow else [None]
 
 
 class SwapperWheelTest(unittest.TestCase):
@@ -33,12 +34,32 @@ class SwapperWheelTest(unittest.TestCase):
         self.s.inverted = {A, B}
         self.s.scroll = {B}
 
-    def test_reversed_only_on_a_swapped_mouse_picked_for_scrolling(self):
-        for raw_first in (False, True):
-            self.assertEqual(wheel(self.s, B, 120, raw_first=raw_first), [(WHEEL, -120)])
-            self.assertEqual(wheel(self.s, B, -240, raw_first=raw_first), [(WHEEL, 240)])
-            self.assertEqual(wheel(self.s, A, 120, raw_first=raw_first), [(WHEEL, 120)])   # swapped, not picked
-            self.assertFalse(self.s.pending or self.s.early)
+    def test_raw_first_decided_by_its_own_mouse(self):
+        self.s.moved(A)
+        self.assertEqual(wheel(self.s, B, 120, raw_first=True), [(WHEEL, -120)])
+        self.assertEqual(wheel(self.s, B, -240, raw_first=True), [(WHEEL, 240)])
+        self.assertEqual(wheel(self.s, A, 120, raw_first=True), [None])   # swapped, not picked: untouched
+        self.assertFalse(self.s.pending or self.s.early)
+
+    def test_hook_first_decided_at_once_by_the_mouse_in_use(self):
+        self.s.moved(B)
+        self.assertEqual(self.s.hook(WHEEL, 120, 0), (True, [(WHEEL, -120)]))   # never held back
+        self.assertEqual(self.s.pending, [])
+        self.s.moved(A)
+        self.assertEqual(self.s.hook(WHEEL, 120, 0), (False, []))
+        self.s.last_device = None
+        self.assertEqual(self.s.hook(WHEEL, 120, 0), (False, []))              # (unknown: untouched)
+
+    def test_a_late_raw_input_names_the_next_notch(self):
+        # hook first, then its raw input: that raw input (the same mouse, still scrolling) decides the next notch
+        self.s.moved(A)
+        self.assertEqual(wheel(self.s, B, 120), [None])           # the first notch went by the mouse in use
+        self.assertEqual(wheel(self.s, B, 120), [(WHEEL, -120)])  # then B's own raw input counts
+        self.assertEqual(self.s.early, [])
+
+    def test_a_wheel_raw_input_never_waits_in_early(self):
+        self.assertEqual(self.s.raw(B, WHEEL, 120, 0), [])
+        self.assertEqual((self.s.early, self.s.last_device), ([], B))
 
     def test_picked_but_not_swapped_or_paused_scrolls_normally(self):
         self.s.inverted = {A}
@@ -55,13 +76,15 @@ class SwapperWheelTest(unittest.TestCase):
         out = self.s.raw(A, LEFT, True, 0) + self.s.raw(A, WHEEL, 120, 0)
         self.assertEqual(out, [(RIGHT, True), (WHEEL, 120)])
 
-    def test_unmatched_wheel_guessed_after_the_timeout_and_flushed(self):
+    def test_a_wheel_behind_a_pending_click_is_guessed_or_flushed(self):
         self.s.moved(B)
+        self.s.hook(LEFT, True, 0)
         self.assertEqual(self.s.hook(WHEEL, 120, 0), (True, []))
         self.assertEqual(self.s.expire(100), [])
-        self.assertEqual(self.s.expire(150), [(WHEEL, -120)])     # (the last device: B)
-        self.s.hook(WHEEL, -120, 0)
-        self.assertEqual(self.s.flush(), [(WHEEL, 120)])
+        self.assertEqual(self.s.expire(150), [(RIGHT, True), (WHEEL, -120)])   # (guessed: B, in order)
+        self.s.hook(LEFT, False, 200)
+        self.s.hook(WHEEL, -120, 200)
+        self.assertEqual(self.s.flush()[-1], (WHEEL, 120))
 
     def test_wheel_never_touches_held_buttons(self):
         self.s.hook(LEFT, True, 0)
@@ -158,15 +181,26 @@ class TrayWheelTest(unittest.TestCase):
         self.assertEqual(self.app.swapper.scroll, {B})
         self.assertTrue(self.app.swapper.wheel_active)
 
-    def test_picked_mouse_reversed_through_hook_and_raw(self):
-        self.assertEqual(self.hook(120), 1)                       # swallowed, waits for its raw input
-        self.raw(22, 120)
-        self.assertEqual(self.sent, [(n.MOUSEEVENTF_WHEEL, (-120) & 0xFFFFFFFF, tray.MARK)])
-        self.sent.clear()
-        self.raw(11, -120)                                        # raw first: the hook resolves it
-        self.assertEqual(self.hook(-120), 1)
+    def test_picked_mouse_reversed_at_once(self):
+        self.app.swapper.moved(B)
+        self.assertEqual(self.hook(120), 1)                       # swallowed and decided at once
         self.app._on_message(self.app.hwnd, tray.WM_SEND, 0, 0)
-        self.assertEqual(self.sent, [(n.MOUSEEVENTF_WHEEL, (-120) & 0xFFFFFFFF, tray.MARK)])   # A: unchanged
+        self.assertEqual(self.sent, [(n.MOUSEEVENTF_WHEEL, (-120) & 0xFFFFFFFF, tray.MARK)])
+        self.assertEqual(self.app.swapper.pending, [])
+        self.sent.clear()
+        self.raw(22, 120)                                         # its raw input after: sends nothing
+        self.assertEqual(self.sent, [])
+        self.raw(11, -120)                                        # raw first (A): the hook lets it through
+        self.assertEqual(self.hook(-120), 0)
+        self.app._on_message(self.app.hwnd, tray.WM_SEND, 0, 0)
+        self.assertEqual(self.sent, [])
+
+    def test_wheel_nobody_needs_counts_as_a_move(self):
+        self.app.set_scroll(B, False)
+        self.app.swapper.moved(A)
+        self.raw(22, 120)
+        self.assertEqual(self.app.swapper.last_device, B)          # (the mouse in use)
+        self.assertEqual(self.app.swapper.early, [])
 
     def test_our_own_and_injected_wheels_pass(self):
         self.assertEqual(self.hook(120, flags=n.LLMHF_INJECTED), 0)
@@ -291,3 +325,45 @@ class ScrollWindowTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(sys.maxsize > 2 ** 32 and "AMD64" in sys.version, "x64 machine code")
+class FastWheelTest(TrayWheelTest):
+    """Machine-code Input on: the hook stub hands the wheel to Python only while a reversal can happen."""
+
+    def setUp(self):
+        self.calls = []
+        real = n.stub_wheel
+        self.stub = mock.patch.object(n, "stub_wheel", lambda mem, on: self.calls.append(on) or real(mem, on))
+        self.stub.start()
+        super().setUp()
+        settings.set("FastInput", True)
+        self.app._apply_fast()
+
+    def tearDown(self):
+        super().tearDown()
+        self.stub.stop()
+
+    def test_stub_wheel_follows_the_picks(self):
+        app = self.app
+        self.assertTrue(app._fast)
+        self.assertTrue(app._stub_wheel)                         # (B swapped and picked)
+        app.set_scroll(B, False)
+        self.assertFalse(app._stub_wheel)
+        app.set_scroll(A, True)
+        self.assertTrue(app._stub_wheel)
+        app._command(tray.ID_PAUSE, [])
+        self.assertFalse(app._stub_wheel)                        # paused: nothing reversed
+        app._command(tray.ID_PAUSE, [])
+        self.assertTrue(app._stub_wheel)
+        self.assertEqual(self.calls, [False, True, False, True])  # (only when it changes)
+
+    def test_stub_wheel_failing_to_turn_on_falls_back_to_python(self):
+        app = self.app
+        app.set_scroll(B, False)
+        with mock.patch.object(n, "stub_wheel", lambda mem, on: False):
+            app.set_scroll(B, True)
+        self.assertIs(app._hookproc, app._py[0])                  # the Python callbacks took over
+        self.assertFalse(settings.get("FastInput"))
+        self.app.swapper.moved(B)
+        self.assertEqual(self.hook(120), 1)                       # and the wheel is still reversed
