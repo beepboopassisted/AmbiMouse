@@ -1,4 +1,5 @@
 import ctypes
+import os
 import time
 from ctypes import wintypes as w
 
@@ -24,6 +25,10 @@ WM_SEND = n.WM_APP + 2              # hook resolved events: sent from the window
 WM_UNREACHABLE = n.WM_APP + 3       # the chosen settings folder can't be reached: told once after start
 WM_INPUT_FAILED = n.WM_APP + 4      # the hook or raw input couldn't be set up (wParam = error): told
 WM_TEST_COMMAND = n.WM_APP + 5      # test mode only: a menu command by ID (wParam), as if picked in the tray menu
+WM_UPDATE_FAILED = n.WM_APP + 6     # the last Update Now failed: told once after start
+UPDATE_NOTE = os.path.join(".update", "updateFailed.txt")   # (in the data folder: selfupdate.STAGE)
+UPDATE_FAILED_TEXT = "The last update failed: {0}"
+UPDATE_KEPT_TEXT = "Files that couldn't be put back are in:\n{0}"
 INPUT_FAILED_TEXT = "AmbiMouse can't swap buttons right now (error {0}). Open the menu to retry."
 UNREACHABLE_TEXT = "The settings folder can't be found:\n{0}\n\nThe default folder is used for now."
 EXPIRE_TIMER = 1
@@ -149,6 +154,8 @@ class TrayApp:
             shortcut.ensure()
         if datafolder.unreachable:
             n.user32.PostMessageW(self.hwnd, WM_UNREACHABLE, 0, 0)
+        if os.path.isfile(os.path.join(datafolder.current(), UPDATE_NOTE)):   # (selfupdate only loaded then)
+            n.user32.PostMessageW(self.hwnd, WM_UPDATE_FAILED, 0, 0)
 
     # ---- input ----
     def _sync_input(self):
@@ -386,6 +393,13 @@ class TrayApp:
         if not self._tracking:
             self._post_owed_box()
 
+    def _tell_update_failed(self):   # the last Update Now failed (the helper's updateFailed.txt): told once, then removed
+        from . import selfupdate
+        found = selfupdate.take_failure()
+        if found:
+            why, kept = found
+            self._box(UPDATE_FAILED_TEXT.format(why) + ("\n\n" + UPDATE_KEPT_TEXT.format(kept) if kept else ""))
+
     def _toggle_mouse(self, dev):
         s = self.swapper
         s.inverted ^= {dev}
@@ -446,6 +460,9 @@ class TrayApp:
                 return 0
             elif msg == WM_UNREACHABLE:
                 self._box(UNREACHABLE_TEXT.format(datafolder.unreachable or ""))
+                return 0
+            elif msg == WM_UPDATE_FAILED:
+                self._tell_update_failed()
                 return 0
             elif msg == WM_TEST_COMMAND and datafolder.is_test_mode():
                 # a tray menu command by ID, posted by tests (no menu to click). Test mode only: otherwise any

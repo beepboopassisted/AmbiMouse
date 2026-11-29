@@ -272,11 +272,11 @@ class UpdateWindow:
         self.prepared.set()
         from . import selfupdate
         try:
-            (start or selfupdate.start)(done)   # (the app quits; the helper swaps the files and starts it)
-        except OSError as exc:
+            (start or selfupdate.start)(done, hwnd=self.hwnd)   # (the app quits; the helper swaps the files and starts it)
+        except Exception as exc:  # noqa: BLE001 - shown, never stuck on "Restarting"
             import shutil
             shutil.rmtree(done, ignore_errors=True)
-            self._say(UPDATE_FAILED.format(exc), True)
+            self._say(UPDATE_FAILED.format(getattr(exc, "strerror", None) or exc), True)
             u.EnableWindow(self.controls[ID_DOWNLOAD], True)
 
     @staticmethod
