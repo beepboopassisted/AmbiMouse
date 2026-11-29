@@ -166,6 +166,32 @@ _sig(user32.SetProcessDpiAwarenessContext, w.BOOL, ctypes.c_void_p)
 
 WM_DEVICECHANGE, DBT_DEVNODES_CHANGED = 0x0219, 0x0007
 
+# Every mouse event (moves too) waits for our WH_MOUSE_LL hook while one runs: a throttled thread stalls the
+# cursor. Windows 11 power-throttles (EcoQoS, "Efficiency mode") a background process with no visible window
+# after a long idle; the opt-out keeps the hook answering at full speed (it only runs when input arrives).
+ProcessPowerThrottling, PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 4, 0x1
+THREAD_PRIORITY_HIGHEST = 2
+
+
+class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+    _fields_ = [("Version", w.ULONG), ("ControlMask", w.ULONG), ("StateMask", w.ULONG)]
+
+
+_sig(kernel32.SetProcessInformation, w.BOOL, w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD)
+_sig(kernel32.SetThreadPriority, w.BOOL, w.HANDLE, ctypes.c_int)
+_sig(kernel32.GetCurrentThread, w.HANDLE)
+
+
+def keep_responsive():   # never throttled (control: execution speed, state: off), this thread at high priority
+    s = PROCESS_POWER_THROTTLING_STATE(1, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0)
+    try:
+        throttle_off = bool(kernel32.SetProcessInformation(-1, ProcessPowerThrottling, ctypes.byref(s),
+                                                           ctypes.sizeof(s)))
+        high = bool(kernel32.SetThreadPriority(kernel32.GetCurrentThread(), THREAD_PRIORITY_HIGHEST))
+    except (OSError, AttributeError):   # (never fatal: the app runs as before)
+        return False, False
+    return throttle_off, high
+
 
 def shell_folder(csidl):   # a user shell folder (wherever it is redirected); OSError if unknown
     buf = ctypes.create_unicode_buffer(520)

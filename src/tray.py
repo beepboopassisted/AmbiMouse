@@ -521,6 +521,7 @@ def main():
     mutex = n.kernel32.CreateMutexW(None, False, MUTEX)
     if ctypes.get_last_error() == n.ERROR_ALREADY_EXISTS:
         return 0
+    n.keep_responsive()   # (this thread runs the mouse hook: never throttled, high priority)
     app = TrayApp()
     app.run()
     del mutex
