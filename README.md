@@ -1,4 +1,4 @@
-# AmbiMouse 1.1.2
+# AmbiMouse 1.1.3
 
 **For ambidextrous users and anyone training their other hand: use a left-handed and right-handed mouse at once.** Swaps buttons only on mice you pick; no mouse software needed.
 
@@ -8,7 +8,7 @@
 
 ## Features
 
-**No installer, just [download](../../releases/download/1.1.2/AmbiMouse-1.1.2.zip) and `run`. No dependencies except Python.**
+**No installer, just [download](../../releases/download/1.1.3/AmbiMouse-1.1.3.zip) and `run`. No dependencies except Python.**
 
 - **Per-Mouse Buttons** - Swap the left and right buttons of only the mice you pick. The others stay as they are.
 - **Both Mice At Once** - Each click is matched to the mouse that made it, so both mice work side by side.
@@ -51,7 +51,7 @@ AmbiMouse starts in the system tray (a mouse with a blue and an orange button). 
 ## Known limitations
 
 - Remote Desktop: the menu says "No Mice Over Remote Desktop". Run AmbiMouse on the PC the mice are plugged into.
-- Remote streaming (like Moonlight): the menu says "No Mice Found". Run AmbiMouse on the PC the mice are plugged into.
+- Remote streaming apps: the menu says "No Mice Found". Run AmbiMouse on the PC the mice are plugged into.
 
 ## License
 

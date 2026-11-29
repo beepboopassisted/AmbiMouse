@@ -62,8 +62,6 @@ def git(folder, *args, timeout=30):   # git in `folder`, no console window; OSEr
 
 
 def _writable(folder: str) -> str:
-    """"yes"; "denied" (access denied on a local fixed drive: administrator rights fix it); "no" (anything else:
-    a read-only share or medium, a locked file...)."""
     probe = os.path.join(folder, f".update-write-test-{os.getpid()}")
     try:
         with open(probe, "wb"):
@@ -87,7 +85,6 @@ def _local_fixed(folder: str) -> bool:
 
 
 def mode(folder: str | None = None) -> tuple[str | None, str | None]:
-    """How this copy updates itself: (FILES / GIT / ELEVATE, None), or (None, why it can't: the manual download)."""
     folder = folder or app_folder()
     if not os.path.isfile(os.path.join(folder, f"{PRODUCT}.pyw")):
         return None, "its files are not where they should be"
@@ -173,14 +170,10 @@ def plan(folder, rels):   # every file of the release in; files of OWN_DIRS it n
 
 
 def stage_folder() -> str:
-    """The update folder: <data folder>/.update (never in the app folder)."""
     return os.path.join(data_folder(), STAGE)
 
 
 def take_failure():
-    """The last update's failure, once (told at the start after it): (why, the folder holding files that
-    couldn't be put back, or None). Its updateFailed.txt is removed, and the update folder too unless old/ holds a
-    file. None: no failed update."""
     import shutil
     stage = stage_folder()
     note = os.path.join(stage, "updateFailed.txt")
@@ -215,9 +208,6 @@ def _last_line(r) -> str:
 
 
 def prepare(latest, folder: str | None = None, fetch_zip=None, how: str | None = None) -> str:
-    """Gets `latest` (an update.Latest) ready to install the way `mode()` says; returns the update folder (its
-    plan.json says how). Nothing in the app folder changes. OSError / ValueError when it can't be done (the
-    update folder is removed again)."""
     folder = folder or app_folder()
     if how is None:
         how, reason = mode(folder)
@@ -265,10 +255,6 @@ def _prepare_files(latest, folder: str, stage: str, fetch_zip) -> str:
 
 
 def _prepare_elevated(latest, fetch_zip) -> str:
-    """(ELEVATE) Only the checked zip, in the update folder, and its SHA-256 (taken from the downloaded bytes).
-    The elevated helper (the app's own update_apply.py, in the protected app folder) reads it once into memory,
-    refuses it unless those bytes have this hash (given on its command line: a user program can change the
-    update folder), then unpacks it from memory."""
     import hashlib
     import json
     import shutil
@@ -290,8 +276,6 @@ def _prepare_elevated(latest, fetch_zip) -> str:
 
 
 def _prepare_git(latest, folder: str) -> str:
-    """Fetches only the release's tag from origin, into a ref of its own (the clone's own tags never change); it
-    must hold that version, fast-forward this clone and not overwrite an untracked file of it."""
     import shutil
     tag = latest.version
     ref = f"refs/update-check/{tag}"
@@ -333,15 +317,11 @@ def _own_script() -> str:
 
 
 def helper_command(stage: str, pid: int | None = None) -> list[str]:
-    """(FILES / GIT) The process that finishes the update: update_apply.py from the update folder (never the
-    app's own copy, which it replaces), told this process, the app folder and how to start the app again."""
     return [app_command()[0], "-I", "-S", "-B", os.path.join(stage, "update_apply.py"),
             str(os.getpid() if pid is None else pid), app_folder(), stage, *app_command()]
 
 
 def elevated_command(stage: str, pid: int | None = None) -> list[str]:
-    """(ELEVATE) Run as administrator: the app's own update_apply.py (in the protected app folder, read before
-    it is replaced), the zip in %TEMP% and its hash (the command line can't be changed afterwards)."""
     import json
     with open(os.path.join(stage, "plan.json"), encoding="utf-8") as fh:
         p = json.load(fh)
@@ -350,9 +330,6 @@ def elevated_command(stage: str, pid: int | None = None) -> list[str]:
 
 
 def restarter_command(stage: str, pid: int | None = None) -> list[str]:
-    """(ELEVATE) Not elevated: reads the elevated helper's process handle from its stdin, waits for it to end,
-    deletes `stage` (the zip), passes on the helper's failure, then starts the app (never as administrator, never
-    while this process `pid` still runs)."""
     return [app_command()[0], "-I", "-S", "-B", _own_script(), "--restart-after",
             str(os.getpid() if pid is None else pid), app_folder(), stage,
             *app_command()]
@@ -365,12 +342,6 @@ def _plan_mode(stage: str) -> str:
 
 
 def start(stage: str, run_elevated=None, hwnd: int = 0) -> None:
-    """Starts the helper, then quits the app (its normal exit; the helper waits for it). ELEVATE: the restarter
-    first (not elevated; a failure here: OSError, nothing started), then the helper as administrator (Windows
-    asks, over `hwnd`; a "no": OSError, the restarter ends, nothing changed), whose process handle goes to the
-    restarter (a handle: a process id of an elevated process may not be openable; SYNCHRONIZE and its exit code
-    only, so the restarter can't be used to reach into the elevated process). That hand-over failing: OSError and the app keeps
-    running (the restarter ends and removes the zip; the helper gives up when the app doesn't quit)."""
     import subprocess
     from . import tray
     if _plan_mode(stage) != ELEVATE:
@@ -401,8 +372,6 @@ _DUP = _CLOSE = None  # DuplicateHandle, CloseHandle: declared on first use
 
 
 def _give_handle(handle: int, pid: int) -> int:
-    """`handle` duplicated into process `pid` able only to wait for it and read its exit code; its value there.
-    OSError when it can't be done."""
     global _DUP
     import ctypes
     from ctypes import wintypes as w
@@ -442,7 +411,6 @@ _SEI = None  # (SHELLEXECUTEINFOW, ShellExecuteExW), declared on first use
 
 
 def _declare():
-    """ShellExecuteExW, declared once (its SHELLEXECUTEINFOW type: `.argtypes[0]._type_`)."""
     global _SEI
     if _SEI is None:
         import ctypes
@@ -469,8 +437,6 @@ def _sei_type():
 
 
 def _run_elevated(cmd: list[str], hwnd: int = 0) -> int:
-    """Starts `cmd` as administrator (ShellExecuteEx "runas": the UAC prompt, over `hwnd`, its answer awaited);
-    its process handle (the caller closes it). OSError when it can't start or the user says no."""
     import ctypes
     import subprocess
     info = _sei_type()()

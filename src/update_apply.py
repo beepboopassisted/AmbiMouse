@@ -69,12 +69,10 @@ def _kernel32():
 
 
 def _wait(handle, ms: int) -> bool:
-    """True: it ended (WAIT_OBJECT_0); False: timed out or failed."""
     return _kernel32().WaitForSingleObject(handle, ms) == 0
 
 
 def wait_for(pid: int, ms: int = WAIT_MS) -> bool:
-    """True once process `pid` has ended (or was gone already); False: still running after `ms`."""
     k = _kernel32()
     h = k.OpenProcess(0x00100000, 0, pid)  # SYNCHRONIZE (gone already: nothing to wait for)
     if not h:
@@ -86,7 +84,6 @@ def wait_for(pid: int, ms: int = WAIT_MS) -> bool:
 
 
 def _move(src: str, dst: str) -> None:
-    """os.replace, or a copy then a delete when the folders are on different drives."""
     try:
         os.replace(src, dst)
     except OSError as exc:
@@ -105,7 +102,6 @@ def _inside(folder: str, rel: str) -> str:
 
 
 def apply(folder: str, stage: str) -> None:
-    """Moves the new files in (and the removed ones out); on any failure every file goes back."""
     with open(os.path.join(stage, "plan.json"), encoding="utf-8") as fh:
         plan = json.load(fh)
     new, old = os.path.join(stage, "new"), os.path.join(stage, "old")
@@ -141,11 +137,11 @@ def apply(folder: str, stage: str) -> None:
 
 
 class Changed(ValueError):
-    """The zip isn't the one the app checked."""
+    pass
 
 
 class NotPutBack(OSError):
-    """A swap failed and some old files couldn't be put back: kept in <app folder>/.update/old."""
+    pass
 
 
 def _write(target: str, data: bytes) -> None:
@@ -163,8 +159,6 @@ def _write(target: str, data: bytes) -> None:
 
 
 def read_release(zpath: str, sha256: str) -> dict:
-    """{path: bytes} of the release zip at `zpath`, read ONCE: refused (Changed) unless those bytes have
-    `sha256`; ValueError when it isn't safe to unpack or isn't this app's release."""
     import hashlib
     import io
     import zipfile
@@ -193,8 +187,6 @@ def read_release(zpath: str, sha256: str) -> dict:
 
 
 def swap_in_memory(folder: str, files: dict, remove: list) -> None:
-    """The swap, old files kept in memory: on any failure every file goes back; those that can't are written to
-    <folder>/.update/old (NotPutBack)."""
     done = []  # (path in the app folder, its old bytes or None: there was none)
     try:
         for rel in remove:
@@ -240,8 +232,6 @@ def swap_in_memory(folder: str, files: dict, remove: list) -> None:
 
 
 def apply_elevated(folder: str, zpath: str, sha256: str) -> None:
-    """(As administrator) The release read once and checked against `sha256` (read_release), then swapped in
-    from memory (files the release no longer has in OWN_DIRS removed)."""
     files = read_release(zpath, sha256)
     remove = []
     for own in OWN_DIRS:
@@ -267,13 +257,10 @@ def elevated_exit_code(exc: BaseException) -> int:
 
 
 def elevated_failure(code: int, folder: str) -> str:
-    """The elevated helper's exit code in words."""
     return ELEVATED_FAILED.get(code, ELEVATED_FAILED[1]).format(kept=os.path.join(folder, STAGE, "old"))
 
 
 def wait_handle_from_stdin(ms: int) -> tuple:
-    """(--restart-after) The elevated helper's process handle, as a number on stdin, waited for: (True, its exit
-    code) it ended, (False, None) still running after `ms`, (None, None) no handle came (it never started)."""
     import ctypes
     k = _kernel32()
     stdin = k.GetStdHandle(ctypes.c_ulong(-10 & 0xFFFFFFFF))  # STD_INPUT_HANDLE
@@ -299,7 +286,6 @@ def wait_handle_from_stdin(ms: int) -> tuple:
 
 
 def apply_git(folder: str, target: str) -> None:
-    """Fast-forwards the clone to `target` (all or nothing: git refuses anything but a fast-forward)."""
     import shutil
     import subprocess
     exe = shutil.which("git")
@@ -318,7 +304,6 @@ def start_app(folder: str, cmd: list) -> None:
 
 
 def _why(exc: BaseException) -> str:
-    """The failure in words (an OSError's text, never "[WinError n]")."""
     if isinstance(exc, OSError) and exc.strerror:
         return f"{exc.strerror}: {exc.filename}" if exc.filename else exc.strerror
     return str(exc) or type(exc).__name__
@@ -329,8 +314,6 @@ def _has_files(folder: str) -> bool:
 
 
 def _report(stage: str, failed: str) -> None:
-    """After a failure: `stage` keeps only updateFailed.txt (why) and old/ when it holds a file that couldn't be put
-    back."""
     import shutil
     try:
         names = os.listdir(stage)
