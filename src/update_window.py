@@ -66,14 +66,11 @@ class UpdateWindow:
     _wndproc = None
 
     @classmethod
-    def show(cls, icon=0, owner=None, fetch=None, can_update=None):   # can_update None: selfupdate.why_not decides
+    def show(cls, icon=0, owner=None, fetch=None, can_update=None):   # can_update None: selfupdate.mode decides (check thread)
         if cls.current is not None and cls.current.hwnd:
             u.ShowWindow(cls.current.hwnd, SW_SHOW)
             u.SetForegroundWindow(cls.current.hwnd)
             return cls.current
-        if can_update is None:
-            from . import selfupdate
-            can_update = selfupdate.why_not() is None
         return cls(icon, owner, fetch or update.fetch, can_update)
 
     @classmethod
@@ -91,7 +88,10 @@ class UpdateWindow:
         self.latest = None          # the release the button gets, once found
         self.prepared_result = None   # Update Now: the update folder, or the exception
         self.fetch = fetch
-        self.can_update = can_update
+        # how this copy updates itself (selfupdate FILES / GIT / ELEVATE; None: Download Latest); "?" until the
+        # check's thread has found out (the git checks take a moment)
+        self._how = "?" if can_update is None else ("files" if can_update else None)
+        self.can_update = bool(can_update)
         self.checked = threading.Event()
         self.prepared = threading.Event()
         UpdateWindow.current = self   # (its messages are routed from creation on)
@@ -164,7 +164,7 @@ class UpdateWindow:
             self._set_icon(IDI_INFORMATION)
             self._add("STATIC", CHECKING, SS_NOPREFIX, ID_TEXT, tx, y, tw, th, font)
             by = ch - s(14 + 28)
-            self._add("BUTTON", "Update Now" if self.can_update else "Download Latest", WS_TABSTOP | WS_DISABLED,
+            self._add("BUTTON", "Update Now", WS_TABSTOP | WS_DISABLED,
                       ID_DOWNLOAD,
                       cw - s(16 + 88 + 8 + DOWNLOAD_W), by, s(DOWNLOAD_W), s(28), font)
             self._add("BUTTON", "Close", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, cw - s(16 + 88), by, s(88), s(28), font)
@@ -207,6 +207,12 @@ class UpdateWindow:
             self.result = self.fetch()
         except Exception as exc:   # every failure is shown, never raised
             self.result = exc
+        if self._how == "?":   # (and how this copy can update itself)
+            try:
+                from . import selfupdate
+                self._how = selfupdate.mode()[0]
+            except Exception:   # can't tell: the manual download
+                self._how = None
         u.PostMessageW(hwnd, WM_APP_CHECKED, 0, 0)   # (closed meanwhile: posted to nothing)
 
     def _say(self, text, warn):
@@ -216,6 +222,8 @@ class UpdateWindow:
     def _show_result(self):
         text, can, warn = outcome(self.version, self.result)
         self.latest = self.result if can else None
+        self.can_update = self._how not in (None, "?")
+        u.SetWindowTextW(self.controls[ID_DOWNLOAD], "Update Now" if self.can_update else "Download Latest")
         self._say(text, warn)
         u.EnableWindow(self.controls[ID_DOWNLOAD], can)
         self.checked.set()
@@ -247,7 +255,7 @@ class UpdateWindow:
         def work(hwnd=self.hwnd):
             try:
                 from . import selfupdate
-                self.prepared_result = (prepare or selfupdate.prepare)(latest)
+                self.prepared_result = (prepare or selfupdate.prepare)(latest, how=self._how)
             except Exception as exc:   # shown; nothing was changed
                 self.prepared_result = exc
             u.PostMessageW(hwnd, WM_APP_PREPARED, 0, 0)

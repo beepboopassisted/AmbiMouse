@@ -167,7 +167,7 @@ class Dialog(unittest.TestCase):
     def test_the_check_runs_off_the_ui_thread_and_reports_any_failure(self):
         from src import update_window as UW
         posted = []
-        win = SimpleNamespace(fetch=mock.Mock(side_effect=RuntimeError("boom")), result=None)
+        win = SimpleNamespace(fetch=mock.Mock(side_effect=RuntimeError("boom")), result=None, _how=None)
         with mock.patch.object(UW.u, "PostMessageW", side_effect=lambda *a: posted.append(a)):
             UW.UpdateWindow._check(win, 0x1234)
         self.assertIsInstance(win.result, RuntimeError, "shown as a failure, never raised")
