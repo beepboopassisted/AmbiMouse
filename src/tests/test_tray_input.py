@@ -787,16 +787,16 @@ class ThunkTest(unittest.TestCase):
 
     def test_hook_moves_go_straight_on(self):
         lp = 0x123456789ABC
-        for wp in (0x200, 0x203, 0x206, 0x20A, 0x20E):
+        for wp in (0x200, 0x203, 0x206, 0x207, 0x209, 0x20B, 0x20E, 0x1FF, 0x214):
             self.assertEqual(self.hook(-1, wp, lp), 9)
             self.assertEqual(self.take(), [("next", None, -1, wp, lp)])
-        for code in (0, 1, -1):   # (buttons reach Python whatever nCode: Python checks it)
-            for wp in (n.WM_LBUTTONDOWN, n.WM_LBUTTONUP, n.WM_RBUTTONDOWN, n.WM_RBUTTONUP):
+        for code in (0, 1, -1):   # (buttons and the wheel reach Python whatever nCode: Python checks it)
+            for wp in (n.WM_LBUTTONDOWN, n.WM_LBUTTONUP, n.WM_RBUTTONDOWN, n.WM_RBUTTONUP, n.WM_MOUSEWHEEL):
                 self.assertEqual(self.hook(code, wp, lp), 7)
                 self.assertEqual(self.take(), [("py", code, wp, lp)])
 
     def test_wndproc_known_move_skips_python(self):
-        for flags in (0, 0x10, 0x400, 0x10 | 0x400 | 0x800):   # (move, middle down, wheel: no L/R flag)
+        for flags in (0, 0x10, 0x800, 0x10 | 0x20 | 0x800 | 0x100):   # (move, middle, side wheel, X2: no L/R/wheel)
             self.got["flags"] = flags
             self.assertEqual(self.proc(0x77, n.WM_INPUT, 1, 0x4444), 11, flags)
             self.assertEqual(self.take(), [self.get_call(), ("dwp", 0x77, n.WM_INPUT, 1, 0x4444)], flags)
@@ -805,7 +805,8 @@ class ThunkTest(unittest.TestCase):
         self.assertEqual(self.proc(0x77, n.WM_CLOSE, 3, -2), 13)
         self.assertEqual(self.take(), [("proc", 0x77, n.WM_CLOSE, 3, -2)])
         cases = [{"h": 6}, {"flags": n.RI_MOUSE_LEFT_DOWN}, {"flags": n.RI_MOUSE_RIGHT_UP}, {"ret": 0},
-                 {"ret": 0xFFFFFFFF}, {"type": 1}, {"flags": n.RI_MOUSE_LEFT_UP | 0x400}]
+                 {"ret": 0xFFFFFFFF}, {"type": 1}, {"flags": n.RI_MOUSE_LEFT_UP | 0x400},
+                 {"flags": n.RI_MOUSE_WHEEL}, {"flags": n.RI_MOUSE_WHEEL | 0x10 | 0x800}]
         for change in cases:
             self.got.update(change)
             self.assertEqual(self.proc(0x77, n.WM_INPUT, 0, 0x4444), 13, change)
@@ -845,8 +846,8 @@ class ThunkTest(unittest.TestCase):
         return ctypes.c_uint64.from_address(ctx + 0xF8).value
 
     def test_wndproc_frame_unwinds(self):
-        for off, caller in ((0, 0x1111), (64, 0x1111), (84, 0x1111), (88, 0x2222), (164, 0x2222), (205, 0x2222),
-                            (262, 0x2222), (266, 0x1111)):
+        for off, caller in ((0, 0x1111), (64, 0x1111), (84, 0x1111), (88, 0x2222), (164, 0x2222), (189, 0x2222),
+                            (207, 0x2222), (264, 0x2222), (268, 0x1111)):
             self.assertEqual(self.unwind(self.mem + off), caller, off)   # (164: return address of GetRawInputData)
 
     def test_protect_failure_frees_the_memory(self):

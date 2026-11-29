@@ -11,10 +11,13 @@ TITLE = "AmbiMouse Settings"
 CAPTION = "AmbiMouse"
 ID_LINK, ID_STARTUP, ID_ADVANCED, ID_START_MENU = 101, 102, 103, 104
 ID_FOLDER_LABEL, ID_FOLDER, ID_BROWSE, ID_DEFAULT, ID_APPLY, ID_FAST = 108, 109, 110, 111, 112, 113
-IN_BOX = (ID_FOLDER_LABEL, ID_FOLDER, ID_BROWSE, ID_DEFAULT, ID_APPLY, ID_FAST)
+ID_FAST_HELP = 116       # the ? after Machine-code Input: what it does (FAST_HELP)
+IN_BOX = (ID_FOLDER_LABEL, ID_FOLDER, ID_BROWSE, ID_DEFAULT, ID_APPLY, ID_FAST, ID_FAST_HELP)
 IDOK, IDCANCEL, IDYES, IDNO = 1, 2, 6, 7
 ID_UPDATE = 114          # Check For Updates (bottom row, left; Close on its right): update_window
 UPDATE_W = 128
+ID_SCROLL = 115          # Invert Scrolling... (first row, right-aligned): scroll_window
+SCROLL_W = 128
 WS_CHILD, WS_VISIBLE, WS_TABSTOP, WS_DISABLED = 0x40000000, 0x10000000, 0x00010000, 0x08000000
 WS_CAPTION, WS_SYSMENU, WS_EX_DLGMODALFRAME, WS_EX_CLIENTEDGE = 0x00C00000, 0x00080000, 0x1, 0x200
 BS_DEFPUSHBUTTON, BS_AUTOCHECKBOX = 0x1, 0x3
@@ -33,6 +36,8 @@ WM_NCDESTROY = 0x82
 MONITOR_DEFAULTTONEAREST = 2
 MB_OK, MB_YESNO, MB_YESNOCANCEL = 0x0, 0x4, 0x3
 MB_ICONWARNING, MB_ICONQUESTION, MB_DEFBUTTON2, MB_DEFBUTTON3 = 0x30, 0x20, 0x100, 0x200
+MB_ICONINFORMATION = 0x40
+BCM_GETIDEALSIZE = 0x1601
 BIF_RETURNONLYFSDIRS, BIF_NEWDIALOGSTYLE = 0x1, 0x40
 COINIT_APARTMENTTHREADED, RPC_E_CHANGED_MODE = 0x2, -2147417850
 
@@ -48,6 +53,16 @@ BOX_BORDER_PX = 1
 BOX_BORDER = 0x1818A0    # COLORREF of rgb(160, 24, 24): a deep red
 ICON_FONTS = ("Segoe Fluent Icons", "Segoe MDL2 Assets")
 FOLDER_GLYPH = "\ue838"  # FolderOpen
+HELP_GLYPH = "\ue9ce"    # Unknown (a ? in a circle)
+HELP_W = 24
+FAST_TITLE = "Machine-code Input"
+FAST_HELP = ("With this on, AmbiMouse puts a few hundred bytes of x64 machine code in memory when it starts. "
+             "That code handles mouse moves without running any Python. Only clicks and scrolling "
+             "go on to AmbiMouse's Python code.\n\n"
+             "The result is about 30% less CPU while you move the mouse with a mouse swapped. Nothing changes while "
+             "no mouse is swapped, because AmbiMouse doesn't watch the mouse then.\n\n"
+             "It's experimental. If the machine code can't be set up, or Windows isn't 64-bit, AmbiMouse quietly "
+             "uses its normal Python path. Turning it off removes the code.")
 
 STARTUP_FAIL = "Start With Windows could not be changed.\n\n{0}"
 MSG = {
@@ -114,6 +129,9 @@ n._sig(u.AdjustWindowRectExForDpi, w.BOOL, P(w.RECT), w.DWORD, w.BOOL, w.DWORD, 
 n._sig(u.GetSysColor, w.DWORD, ctypes.c_int)
 n._sig(u.GetSysColorBrush, w.HBRUSH, ctypes.c_int)
 n._sig(u.IsDialogMessageW, w.BOOL, w.HWND, P(w.MSG))
+n._sig(u.GetDC, w.HDC, w.HWND)
+n._sig(u.ReleaseDC, ctypes.c_int, w.HWND, w.HDC)
+n._sig(u.DrawTextW, ctypes.c_int, w.HDC, w.LPCWSTR, ctypes.c_int, P(w.RECT), w.UINT)
 n._sig(g.CreateFontW, w.HFONT, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.DWORD,
        w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.LPCWSTR)
 n._sig(g.CreateSolidBrush, w.HBRUSH, w.DWORD)
@@ -134,6 +152,7 @@ n._sig(ole32.CoTaskMemFree, None, ctypes.c_void_p)
 _actctx = None
 _icon_face = None
 _update = None   # update_window, once Check For Updates was clicked
+_scroll = None   # scroll_window, once Invert Scrolling was clicked
 
 
 def _visual_styles():
@@ -252,12 +271,13 @@ class SettingsWindow:
     _wndproc = None
 
     @classmethod
-    def show(cls, icon=0, on_folder=None, on_fast=None):
+    def show(cls, icon=0, on_folder=None, on_fast=None, scroll=None):
+        # scroll: the tray app (scroll_mice / set_scroll) for Invert Scrolling
         if cls.current is not None and cls.current.hwnd:
             u.ShowWindow(cls.current.hwnd, SW_SHOW)
             u.SetForegroundWindow(cls.current.hwnd)
             return cls.current
-        cls.current = cls(icon, on_folder, on_fast)
+        cls.current = cls(icon, on_folder, on_fast, scroll)
         return cls.current
 
     @classmethod
@@ -267,9 +287,10 @@ class SettingsWindow:
 
     @classmethod
     def dialog_message(cls, msg):
-        upd = _update and _update.UpdateWindow.current   # (owned by Settings: only while Settings exists)
-        if upd is not None and upd.hwnd and u.IsDialogMessageW(upd.hwnd, ctypes.byref(msg)):
-            return True
+        for mod, cls_name in ((_update, "UpdateWindow"), (_scroll, "ScrollWindow")):   # (owned by Settings)
+            sub = mod and getattr(mod, cls_name).current
+            if sub is not None and sub.hwnd and u.IsDialogMessageW(sub.hwnd, ctypes.byref(msg)):
+                return True
         cur = cls.current
         return bool(cur is not None and cur.hwnd and u.IsDialogMessageW(cur.hwnd, ctypes.byref(msg)))
 
@@ -282,7 +303,16 @@ class SettingsWindow:
         except OSError:
             return None
 
-    def __init__(self, icon=0, on_folder=None, on_fast=None):
+    def invert_scrolling(self):   # the Invert Scrolling dialog (its module loads now)
+        global _scroll
+        from . import scroll_window
+        _scroll = scroll_window
+        try:
+            return scroll_window.ScrollWindow.show(self.icon, self.hwnd, self.scroll)
+        except OSError:
+            return None
+
+    def __init__(self, icon=0, on_folder=None, on_fast=None, scroll=None):
         self.hwnd = None
         self.controls = {}
         self.fonts = []
@@ -291,6 +321,7 @@ class SettingsWindow:
         self.box_at = None
         self.on_folder = on_folder
         self.on_fast = on_fast
+        self.scroll = scroll
         self.icon = icon   # (also the update dialog's)
         SettingsWindow.current = self   # (its messages are routed from creation on)
         hinst = k.GetModuleHandleW(None)
@@ -344,8 +375,11 @@ class SettingsWindow:
             except OSError:
                 self._add("STATIC", version, SS_CENTER, ID_LINK, s(16), s(16), cw - s(32), s(20), bold)
             self._add("BUTTON", "Start With Windows", WS_TABSTOP | BS_AUTOCHECKBOX | manage, ID_STARTUP,
-                      s(16), s(42), cw - s(32), s(24), font)
+                      s(16), s(42), cw - s(32 + SCROLL_W + 8), s(24), font)
             self._check(ID_STARTUP, startup.enabled())
+            # Invert Scrolling: on the first row, right-aligned (centered on the checkbox)
+            self._add("BUTTON", "Invert Scrolling...", WS_TABSTOP, ID_SCROLL,
+                      cw - s(16 + SCROLL_W), s(42 - 2), s(SCROLL_W), s(28), font)
             menu_on = bool(settings.get("StartMenu"))
             self._add("BUTTON", "Add To Start Menu", WS_TABSTOP | BS_AUTOCHECKBOX | manage | start_menu_style(menu_on),
                       ID_START_MENU, s(16), s(42 + 28), cw - s(32), s(24), font)
@@ -368,9 +402,17 @@ class SettingsWindow:
                       right - s(88 + 8 + 88), s(fy + 54), s(88), s(28), font)
             self._add("BUTTON", "Apply", WS_TABSTOP, ID_APPLY, right - s(88), s(fy + 54), s(88), s(28), font)
             self.update_folder_buttons()
+            fast_y = fy + 54 + 28 + 10
             self._add("BUTTON", "Machine-code Input (Faster && Experimental)", WS_TABSTOP | BS_AUTOCHECKBOX,
-                      ID_FAST, left, s(fy + 54 + 28 + 10), right - left, s(FAST_H), font)
+                      ID_FAST, left, s(fast_y), right - left - s(HELP_W + 4), s(FAST_H), font)
             self._check(ID_FAST, settings.get("FastInput"))
+            # the ? right after the checkbox's text (the checkbox narrowed to its text)
+            size = _SIZE()
+            u.SendMessageW(self.controls[ID_FAST], BCM_GETIDEALSIZE, 0, ctypes.addressof(size))
+            fw = min(size.cx, right - left - s(HELP_W + 4)) if size.cx > 0 else right - left - s(HELP_W + 4)
+            u.SetWindowPos(self.controls[ID_FAST], None, left, s(fast_y), fw, s(FAST_H), SWP_NOZORDER | SWP_NOACTIVATE)
+            self._add("BUTTON", HELP_GLYPH if face else "?", WS_TABSTOP, ID_FAST_HELP,
+                      left + fw + s(4), s(fast_y), s(HELP_W), s(HELP_W), glyphs or font)
             # Check For Updates (left) and Close (right) on the bottom row
             self._add("BUTTON", "Check For Updates", WS_TABSTOP, ID_UPDATE,
                       s(16), ch - s(14 + 28), s(UPDATE_W), s(28), font)
@@ -465,6 +507,9 @@ class SettingsWindow:
         self._check(ID_STARTUP, startup.enabled())
         self._check(ID_START_MENU, settings.get("StartMenu"))
         self._check(ID_FAST, settings.get("FastInput"))
+        sub = _scroll and _scroll.ScrollWindow.current
+        if sub is not None and sub.hwnd:
+            sub.refresh()
         advanced = bool(settings.get("ShowAdvanced"))
         if advanced != self.checked(ID_ADVANCED):
             self._check(ID_ADVANCED, advanced)
@@ -500,6 +545,8 @@ class SettingsWindow:
                 u.DestroyWindow(self.hwnd)
             elif cid == ID_UPDATE and code == 0:
                 self.check_for_updates()
+            elif cid == ID_SCROLL and code == 0:
+                self.invert_scrolling()
             elif cid == ID_FOLDER:
                 if code == EN_CHANGE:
                     self.update_folder_buttons()
@@ -522,6 +569,8 @@ class SettingsWindow:
                 on = self.checked(ID_ADVANCED)
                 settings.set("ShowAdvanced", on)
                 self._show_advanced(on)
+            elif cid == ID_FAST_HELP and code == 0:
+                u.MessageBoxW(self.hwnd, FAST_HELP, FAST_TITLE, MB_OK | MB_ICONINFORMATION)
             elif cid == ID_FAST and code == 0:
                 on = self.checked(ID_FAST)
                 if self.on_fast:   # (stored and shown: what took effect)

@@ -1,5 +1,6 @@
 LEFT = "L"
 RIGHT = "R"
+WHEEL = "W"      # the vertical wheel: its `down` is the delta (one event, nothing held)
 OTHER = {LEFT: RIGHT, RIGHT: LEFT}
 NOW = object()   # raw(before=NOW): the device before is last_device now
 
@@ -8,6 +9,7 @@ class Swapper:
     def __init__(self, timeout_ms=150):
         self.timeout_ms = timeout_ms
         self.inverted = set()      # device ids whose buttons are swapped
+        self.scroll = set()        # device ids whose wheel is also reversed while their buttons are swapped
         self.paused = False
         self.last_device = None    # last device seen in raw input
         self.pending = []     # (button, down, tick_ms) swallowed by the hook
@@ -20,13 +22,17 @@ class Swapper:
     def active(self):
         return not self.paused and bool(self.inverted)
 
+    @property
+    def wheel_active(self):
+        return not self.paused and bool(self.inverted & self.scroll)
+
     def _holds(self, button):
         return any(h[1] == button for h in self.held)
 
     def hook(self, button, down, tick):
         self._prune(tick)
         e = self._take_early(button, down)
-        if not (self.active or self.pending or self._holds(button)):
+        if not (self.pending or (self.wheel_active if button == WHEEL else self.active or self._holds(button))):
             return False, []
         if e is None:
             self.pending.append((button, down, tick))
@@ -47,7 +53,7 @@ class Swapper:
         if device is not None:
             self.last_device = device
         for i, (b, d, _) in enumerate(self.pending):
-            if b == button and d == down:
+            if b == button and (d == down or b == WHEEL):
                 out = []
                 for _ in range(i):
                     out += self._resolve(*self.pending.pop(0)[:2], before, True)
@@ -65,7 +71,7 @@ class Swapper:
 
     def _take_early(self, button, down):
         for i, (b, d, device, _, before) in enumerate(self.early):
-            if b == button and d == down:
+            if b == button and (d == down or b == WHEEL):
                 for _ in range(i + 1):
                     self.early.pop(0)
                 return device, before
@@ -108,7 +114,7 @@ class Swapper:
             if h[2] is not None and dev is not None and dev not in present:
                 held.remove(h)
                 out.append((h[2], False))
-                ups = sum(1 for p in self.pending if p[0] == h[1] and not p[1])
+                ups = sum(1 for p in self.pending if p[0] == h[1] and p[1] is False)
                 if ups > sum(1 for g in held if g[1] == h[1] and g[2] is None):
                     held.append([dev, h[1], None, dev])
         return out
@@ -117,12 +123,15 @@ class Swapper:
         # markers of gone mice whose button has no pending up left
         held = self.held
         if held and any(h[2] is None for h in held):
-            ups = {p[0] for p in self.pending if not p[1]}
+            ups = {p[0] for p in self.pending if not p[1] and p[0] != WHEEL}
             held[:] = [h for h in held if h[2] is not None or h[1] in ups]
 
     def _resolve(self, button, down, device, guessed=False):
         # guessed: the device is only a guess (no raw input matched this event); such a down is held
         # as device None, so the real up of any mouse can still find it
+        if button == WHEEL:   # (the hook's delta, reversed for a swapped mouse picked in Invert Scrolling)
+            flip = not self.paused and device in self.inverted and device in self.scroll
+            return [(WHEEL, -down if flip else down)]
         held = self.held
         if down:
             swap = not self.paused and device in self.inverted

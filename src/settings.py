@@ -2,7 +2,7 @@ import os
 
 from . import datafolder
 
-DEFAULTS = {"Inverted": [], "Paused": False, "ShowAdvanced": False, "FastInput": False, "StartMenu": False}
+DEFAULTS = {"Inverted": [], "ScrollInverted": [], "Paused": False, "ShowAdvanced": False, "FastInput": False, "StartMenu": False}
 _data = None
 
 
@@ -12,9 +12,10 @@ def path():
 
 def _clean(raw):
     data = dict(DEFAULTS)
-    inv = raw.get("Inverted")
-    if isinstance(inv, list):
-        data["Inverted"] = sorted({str(x).upper() for x in inv})
+    for name in ("Inverted", "ScrollInverted"):
+        ids = raw.get(name)
+        if isinstance(ids, list):
+            data[name] = sorted({str(x).upper() for x in ids})
     for name in ("Paused", "ShowAdvanced", "FastInput", "StartMenu"):
         if isinstance(raw.get(name), bool):
             data[name] = raw[name]
@@ -41,7 +42,7 @@ def get(name):
 
 
 def set(name, value):  # noqa: A001 - settings.set like DisplayDesktop's
-    _load()[name] = sorted(set_of(value)) if name == "Inverted" else value
+    _load()[name] = sorted(set_of(value)) if name in ("Inverted", "ScrollInverted") else value
     write()
 
 

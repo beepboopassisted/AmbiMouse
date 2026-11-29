@@ -20,6 +20,7 @@ WM_INPUT_DEVICE_CHANGE = 0x00FE
 WM_INPUT = 0x00FF
 WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0201, 0x0202
 WM_RBUTTONDOWN, WM_RBUTTONUP = 0x0204, 0x0205
+WM_MOUSEWHEEL = 0x020A
 WM_APP = 0x8000
 
 WH_MOUSE_LL = 14
@@ -34,10 +35,12 @@ RID_INPUT = 0x10000003
 RIDI_DEVICENAME = 0x20000007
 RI_MOUSE_LEFT_DOWN, RI_MOUSE_LEFT_UP = 0x1, 0x2
 RI_MOUSE_RIGHT_DOWN, RI_MOUSE_RIGHT_UP = 0x4, 0x8
+RI_MOUSE_WHEEL = 0x400
 
 INPUT_MOUSE = 0
 MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x2, 0x4
 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP = 0x8, 0x10
+MOUSEEVENTF_WHEEL = 0x800
 
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
@@ -243,14 +246,15 @@ def _q(f):
 
 
 GWLP_WNDPROC = -4
-FUNC_TABLE = 276   # RUNTIME_FUNCTION of the WndProc stub's frame, in the stub region
+FUNC_TABLE = 280   # RUNTIME_FUNCTION of the WndProc stub's frame, in the stub region
 
 
 def thunks(hook, proc, raw, size, last, nxt=None, get=None, dwp=None):
-    # FastInput, x64 stubs so mouse moves never enter Python: HOOKPROC at 0 (50 bytes: non-button messages go
-    # straight to CallNextHookEx(NULL, ...)), WNDPROC at 64 (204 bytes: a WM_INPUT move whose hDevice is 0 or
-    # == *last goes straight to DefWindowProcW, read into raw/size); everything else jumps to hook / proc. Then the
-    # unwind data of the WndProc frame (sub rsp,0x48 at 84 .. its final jmp at 266), registered with
+    # FastInput, x64 stubs so mouse moves never enter Python: HOOKPROC at 0 (55 bytes: messages other than the
+    # left/right buttons and the wheel go straight to CallNextHookEx(NULL, ...)), WNDPROC at 64 (206 bytes: a
+    # WM_INPUT move (no left/right button or wheel flag) whose hDevice is 0 or == *last goes straight to
+    # DefWindowProcW, read into raw/size); everything else jumps to hook / proc. Then the
+    # unwind data of the WndProc frame (sub rsp,0x48 at 84 .. its final jmp at 268), registered with
     # RtlAddFunctionTable. Returns (HOOKPROC, WNDPROC, region for free_thunks); None = not x64 / failed
     import sys
     if sys.maxsize < 2 ** 32 or "AMD64" not in sys.version:
@@ -265,12 +269,12 @@ def thunks(hook, proc, raw, size, last, nxt=None, get=None, dwp=None):
     _sig(user32.SetWindowLongPtrW, LRESULT, w.HWND, ctypes.c_int, WNDPROC)
     _sig(user32.GetWindowLongPtrW, ctypes.c_void_p, w.HWND, ctypes.c_int)
     code = bytes.fromhex(
-        "8d82fffdffff 83f804 7711 83f802 740c 48b8{0} ffe0 4d89c1 4989d0 89ca 31c9 48b8{1} ffe0 "
-        "cccccccccccccccccccccccccccc "
+        "8d82fffdffff 83f809 740a 83f804 7711 83f802 740c 48b8{0} ffe0 4d89c1 4989d0 89ca 31c9 48b8{1} ffe0 "
+        "cccccccccccccccccc "
         "81faff000000 740c 48b8{2} ffe0 4883ec48 48894c2428 4889542430 4c89442438 4c894c2440 4c89c9 ba03000010 "
-        "49b8{3} 49b9{4} 41c70130000000 48c744242018000000 48b8{5} ffd0 49ba{3} 85c0 7436 83f8ff 7431 41833a00 "
-        "752b 41f6421c0f 7524 498b4208 4885c0 740f 49bb{6} 493b03 750c 48b8{7} eb0a 48b8{2} 488b4c2428 488b542430 4c8b442438 "
-        "4c8b4c2440 4883c448 ffe0 0104010004820000 54000000 0a010000 0c010000".format(*map(_q, (
+        "49b8{3} 49b9{4} 41c70130000000 48c744242018000000 48b8{5} ffd0 49ba{3} 85c0 7438 83f8ff 7433 41833a00 "
+        "752d 6641f7421c0f04 7524 498b4208 4885c0 740f 49bb{6} 493b03 750c 48b8{7} eb0a 48b8{2} 488b4c2428 488b542430 4c8b442438 "
+        "4c8b4c2440 4883c448 ffe0 cccc 0104010004820000 54000000 0c010000 10010000".format(*map(_q, (
             hook, nxt or user32.CallNextHookEx, proc, ctypes.pointer(raw), ctypes.pointer(size),
             get or user32.GetRawInputData, ctypes.pointer(last), dwp or user32.DefWindowProcW))))
     mem = k.VirtualAlloc(None, len(code), 0x3000, 0x04)   # (MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)

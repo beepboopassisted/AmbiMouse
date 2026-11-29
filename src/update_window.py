@@ -40,10 +40,7 @@ RESTARTING = "Restarting to finish the update to {0}..."
 UPDATE_FAILED = "The update failed: {0}\n\nNothing was changed."
 
 u, k, g = n.user32, n.kernel32, n.gdi32
-n._sig(u.LoadIconW, w.HICON, w.HINSTANCE, ctypes.c_void_p)
-n._sig(u.GetDC, w.HDC, w.HWND)
-n._sig(u.ReleaseDC, ctypes.c_int, w.HWND, w.HDC)
-n._sig(u.DrawTextW, ctypes.c_int, w.HDC, w.LPCWSTR, ctypes.c_int, ctypes.POINTER(w.RECT), w.UINT)
+n._sig(u.LoadIconW, w.HICON, w.HINSTANCE, ctypes.c_void_p)   # (GetDC, ReleaseDC, DrawTextW: settings_window)
 
 
 def outcome(current, result):   # (text, Download Latest enabled, a warning) for a check's result or exception

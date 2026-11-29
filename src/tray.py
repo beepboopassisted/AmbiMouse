@@ -5,7 +5,7 @@ from ctypes import wintypes as w
 
 from . import datafolder, settings, startup
 from . import native as n
-from .swapper import LEFT, RIGHT, Swapper
+from .swapper import LEFT, RIGHT, WHEEL, Swapper
 
 _sw = None   # the settings_window module, loaded when Settings first opens
 
@@ -37,9 +37,10 @@ EXPIRE_TICK_MS = 50
 ID_PAUSE, ID_SETTINGS, ID_EXIT, ID_MOUSE = 1, 2, 3, 1000
 
 HOOK_MSGS = {n.WM_LBUTTONDOWN: (LEFT, True), n.WM_LBUTTONUP: (LEFT, False),
-             n.WM_RBUTTONDOWN: (RIGHT, True), n.WM_RBUTTONUP: (RIGHT, False)}
+             n.WM_RBUTTONDOWN: (RIGHT, True), n.WM_RBUTTONUP: (RIGHT, False), n.WM_MOUSEWHEEL: (WHEEL, None)}
 RAW_FLAGS = ((n.RI_MOUSE_LEFT_DOWN, LEFT, True), (n.RI_MOUSE_LEFT_UP, LEFT, False),
              (n.RI_MOUSE_RIGHT_DOWN, RIGHT, True), (n.RI_MOUSE_RIGHT_UP, RIGHT, False))
+RAW_BUTTONS = 0xF | n.RI_MOUSE_WHEEL   # raw input button flags handled (the rest are moves to us)
 RAW_SIZE = ctypes.sizeof(n.RAWINPUT)
 SEND_FLAGS = {(LEFT, True): n.MOUSEEVENTF_LEFTDOWN, (LEFT, False): n.MOUSEEVENTF_LEFTUP,
               (RIGHT, True): n.MOUSEEVENTF_RIGHTDOWN, (RIGHT, False): n.MOUSEEVENTF_RIGHTUP}
@@ -55,7 +56,11 @@ def send(events):
     arr = (n.INPUT * len(events))()
     for i, key in enumerate(events):
         arr[i].type = n.INPUT_MOUSE
-        arr[i].mi.dwFlags = SEND_FLAGS[key]
+        if key[0] == WHEEL:   # (WHEEL, delta)
+            arr[i].mi.dwFlags = n.MOUSEEVENTF_WHEEL
+            arr[i].mi.mouseData = key[1] & 0xFFFFFFFF
+        else:
+            arr[i].mi.dwFlags = SEND_FLAGS[key]
         arr[i].mi.dwExtraInfo = MARK
     n.user32.SendInput(len(events), arr, ctypes.sizeof(n.INPUT))
 
@@ -111,6 +116,7 @@ class TrayApp:
     def __init__(self):
         self.swapper = Swapper()
         self.swapper.inverted, self.swapper.paused = settings.load()
+        self.swapper.scroll = settings.set_of(settings.get("ScrollInverted"))
         self._input_failed = False   # (the warning box shows once until the menu is opened again)
         self._tracking = False       # the tray menu is open (a warning box waits until it closes)
         self._owed_box = None        # error of a warning box that waited for the menu or another box
@@ -238,6 +244,7 @@ class TrayApp:
 
     def _make_hook(self):
         msgs, nxt, flags_at = HOOK_MSGS, n.user32.CallNextHookEx, ctypes.c_uint32.from_address
+        data_at = ctypes.c_int32.from_address
         s, post, clock = self.swapper, n.user32.PostMessageW, time.monotonic
         injected = n.LLMHF_INJECTED | n.LLMHF_LOWER_IL_INJECTED
 
@@ -246,6 +253,8 @@ class TrayApp:
                 try:
                     if not flags_at(lparam + 12).value & injected:   # MSLLHOOKSTRUCT.flags
                         button, down = msgs[wparam]
+                        if down is None:   # (the wheel: its delta, the high word of MSLLHOOKSTRUCT.mouseData)
+                            down = data_at(lparam + 8).value >> 16
                         swallow, out = s.hook(button, down, clock() * 1000.0)
                         if out:
                             self.outbox += out
@@ -275,7 +284,7 @@ class TrayApp:
         if got == 0 or got == 0xFFFFFFFF or raw.header.dwType:   # (RIM_TYPEMOUSE = 0)
             return
         m = raw.mouse
-        flags = m.usButtonFlags & 0xF
+        flags = m.usButtonFlags & RAW_BUTTONS
         h = raw.header.hDevice
         if not flags:
             if h != self._last_h and m.ulExtraInformation != MARK:
@@ -298,6 +307,8 @@ class TrayApp:
         for bit, button, down in RAW_FLAGS:
             if flags & bit:
                 out += s.raw(device, button, down, tick, before)
+        if flags & n.RI_MOUSE_WHEEL and (s.wheel_active or s.pending):   # (signed delta)
+            out += s.raw(device, WHEEL, ctypes.c_short(m.usButtonData).value, tick, before)
         send(out)
         if not s.active or self._fast_due is not None:
             self._sync_input()
@@ -400,6 +411,27 @@ class TrayApp:
             why, kept = found
             self._box(UPDATE_FAILED_TEXT.format(why) + ("\n\n" + UPDATE_KEPT_TEXT.format(kept) if kept else ""))
 
+    def scroll_mice(self):
+        # for Invert Scrolling: (mice listed as in the tray menu, plus picked ones not connected; the no-mice
+        # line or None)
+        from . import mice
+        s = self.swapper
+        attached = mice.list_mice()
+        if attached is None:
+            attached = self._last_listed
+        ids = {dev for dev, _ in attached}
+        listed = attached + mice.absent_labels(sorted((s.inverted | s.scroll) - ids))
+        empty = None
+        if not attached:
+            empty = "No Mice Over Remote Desktop" if n.user32.GetSystemMetrics(n.SM_REMOTESESSION) else "No Mice Found"
+        return [(dev, label, dev in s.scroll) for dev, label in listed], empty
+
+    def set_scroll(self, dev, on):
+        s = self.swapper
+        s.scroll = (s.scroll | {dev}) if on else (s.scroll - {dev})
+        settings.set("ScrollInverted", s.scroll)
+        return dev in s.scroll
+
     def _toggle_mouse(self, dev):
         s = self.swapper
         s.inverted ^= {dev}
@@ -417,7 +449,7 @@ class TrayApp:
             self._icon(n.NIM_MODIFY)
             self._sync_input()
         elif cmd == ID_SETTINGS:
-            _settings_window().SettingsWindow.show(self.icons[False], self.folder_changed, self.set_fast)
+            _settings_window().SettingsWindow.show(self.icons[False], self.folder_changed, self.set_fast, self)
             return
         elif cmd == ID_EXIT:
             n.user32.DestroyWindow(self.hwnd)
@@ -430,6 +462,7 @@ class TrayApp:
         if keep_new:
             settings.forget()
             self.swapper.inverted, self.swapper.paused = settings.load()
+            self.swapper.scroll = settings.set_of(settings.get("ScrollInverted"))
             self._icon(n.NIM_MODIFY)
             self._apply_fast()
             self._sync_input()
