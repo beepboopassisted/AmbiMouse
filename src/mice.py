@@ -12,7 +12,7 @@ n._sig(cfgmgr32.CM_Get_DevNode_PropertyW, w.ULONG, w.DWORD, ctypes.POINTER(n.DEV
 
 GENERIC = {"hid-compliant mouse", "usb input device", "hid-compliant device", "usb composite device",
            "bluetooth low energy gatt compliant hid device", "bluetooth le device", "bluetooth device"}
-# Bluetooth placeholders: "Bluetooth LE Service {guid}", "Bluetooth LE Device c91a7a10004c".
+# Bluetooth placeholders: "Bluetooth LE Service {guid}", "Bluetooth LE Device aabbccddeeff".
 _GENERIC_RE = re.compile(r"bluetooth (le )?(service|device) (\{[0-9a-f-]+\}|[0-9a-f]{12})", re.I)
 _FMT_DEVICE = "a45c254e-df1c-4efd-8020-67d146a850e0"
 _KEY_BUS_DESC = ("540b947e-8b40-45bc-a8a2-6a0b894cbda2", 4)

@@ -20,7 +20,6 @@ n._sig(u.CheckMenuItem, w.DWORD, w.HMENU, w.UINT, w.UINT)
 n._sig(u.ClientToScreen, w.BOOL, w.HWND, P(w.POINT))
 n._sig(u.GetClassNameW, ctypes.c_int, w.HWND, w.LPWSTR, ctypes.c_int)
 n._sig(u.EnumThreadWindows, w.BOOL, w.DWORD, ENUMPROC, w.LPARAM)
-n._sig(k.GetCurrentThreadId, w.DWORD)
 
 
 def _class(hwnd):

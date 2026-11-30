@@ -217,7 +217,8 @@ class TestCommand(unittest.TestCase):
         """Any other program can't open Settings or quit the app; tests (test mode) drive the menu with it."""
         from src import tray
         for test_mode, want in ((False, []), (True, [mock.call(tray.ID_SETTINGS, [])])):
-            app = SimpleNamespace(_command=mock.Mock(), _fail=mock.Mock(), taskbar_created=0xC123)
+            app = SimpleNamespace(_command=mock.Mock(), _fail=mock.Mock(), taskbar_created=0xC123,
+                                  hwnd=0x1234, ihwnd=0x1234)   # (one thread: the tray window is the input one)
             with mock.patch.object(tray.datafolder, "is_test_mode", return_value=test_mode), \
                     mock.patch.object(tray.n.user32, "DefWindowProcW", return_value=0):
                 tray.TrayApp._on_message(app, 0x1234, tray.WM_TEST_COMMAND, tray.ID_SETTINGS, 0)

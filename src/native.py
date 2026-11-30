@@ -138,6 +138,7 @@ _sig(user32.GetMessageW, w.BOOL, P(w.MSG), w.HWND, w.UINT, w.UINT)
 _sig(user32.TranslateMessage, w.BOOL, P(w.MSG))
 _sig(user32.DispatchMessageW, LRESULT, P(w.MSG))
 _sig(user32.PostQuitMessage, None, ctypes.c_int)
+_sig(user32.SendMessageW, LRESULT, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
 _sig(user32.RegisterWindowMessageW, w.UINT, w.LPCWSTR)
 _sig(user32.SetTimer, ctypes.c_size_t, w.HWND, ctypes.c_size_t, w.UINT, ctypes.c_void_p)
 _sig(user32.KillTimer, w.BOOL, w.HWND, ctypes.c_size_t)
@@ -183,6 +184,7 @@ class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
 _sig(kernel32.SetProcessInformation, w.BOOL, w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD)
 _sig(kernel32.SetThreadPriority, w.BOOL, w.HANDLE, ctypes.c_int)
 _sig(kernel32.GetCurrentThread, w.HANDLE)
+_sig(kernel32.GetCurrentThreadId, w.DWORD)
 
 
 def keep_responsive():   # never throttled (control: execution speed, state: off), this thread at high priority
@@ -249,6 +251,69 @@ GWLP_WNDPROC = -4
 FUNC_TABLE = 276   # RUNTIME_FUNCTION of the WndProc stub's frame, in the stub region
 
 
+def _x64():
+    import sys
+    return sys.maxsize > 2 ** 32 and "AMD64" in sys.version
+
+
+_exec_declared = []
+
+
+def _exec_apis():   # (made on first use: not exported by 32-bit kernel32)
+    if not _exec_declared:
+        k = kernel32
+        _sig(k.VirtualAlloc, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, w.DWORD, w.DWORD)
+        _sig(k.VirtualProtect, w.BOOL, ctypes.c_void_p, ctypes.c_size_t, w.DWORD, P(w.DWORD))
+        _sig(k.VirtualFree, w.BOOL, ctypes.c_void_p, ctypes.c_size_t, w.DWORD)
+        _sig(k.FlushInstructionCache, w.BOOL, w.HANDLE, ctypes.c_void_p, ctypes.c_size_t)
+        _sig(k.RtlAddFunctionTable, w.BOOLEAN, ctypes.c_void_p, w.DWORD, ctypes.c_uint64)
+        _sig(k.RtlDeleteFunctionTable, w.BOOLEAN, ctypes.c_void_p)
+        _exec_declared.append(True)
+
+
+def _executable(code, table):
+    # code in its own page: written, then PAGE_EXECUTE_READ (never writable and executable at once), its unwind
+    # data (RUNTIME_FUNCTION at `table`) registered. Returns the address; None = failed (nothing left behind)
+    k = kernel32
+    mem = k.VirtualAlloc(None, len(code), 0x3000, 0x04)   # (MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if not mem:
+        return None
+    ctypes.memmove(mem, code, len(code))
+    old = w.DWORD()
+    if not k.VirtualProtect(mem, len(code), 0x20, ctypes.byref(old)) or not k.RtlAddFunctionTable(
+            mem + table, 1, mem):   # (PAGE_EXECUTE_READ)
+        k.VirtualFree(mem, 0, 0x8000)   # (MEM_RELEASE)
+        return None
+    k.FlushInstructionCache(-1, mem, len(code))
+    return mem
+
+
+LOOP_TABLE = 84   # message_loop: its RUNTIME_FUNCTION (UNWIND_INFO at 76)
+LOOPFUNC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+
+
+def message_loop(switch, get=None, dispatch=None):
+    # Machine-code Input: the input thread's message loop in x64 (74 bytes), so a mouse move's WM_INPUT reaches
+    # the WndProc stub without entering Python: loop(&MSG) = GetMessageW(&MSG, NULL, 0, 0) <= 0 → returns it
+    # (WM_QUIT 0 / error -1); message `switch` → returns 1 without dispatching it (the loop is being changed);
+    # else DispatchMessageW(&MSG) and again. Frame: push rbx; sub rsp,0x20 (unwind data at 76, RUNTIME_FUNCTION
+    # at 84). Returns (callable, region for free_loop); None = not x64 / failed
+    if not _x64():
+        return None
+    _exec_apis()
+    code = bytes.fromhex(
+        "53 4883ec20 4889cb 4889d9 31d2 4531c0 4531c9 48b8{0} ffd0 85c0 7e21 817b08{1} 7507 b801000000 eb11 "
+        "4889d9 48b8{2} ffd0 ebc4 4883c420 5b c3 cccc 0105020005320130 00000000 4a000000 4c000000".format(
+            _q(get or user32.GetMessageW), switch.to_bytes(4, "little").hex(),_q(dispatch or user32.DispatchMessageW)))
+    mem = _executable(code, LOOP_TABLE)
+    return (LOOPFUNC(mem), mem) if mem else None
+
+
+def free_loop(mem):   # only once the loop has returned
+    kernel32.RtlDeleteFunctionTable(mem + LOOP_TABLE)
+    kernel32.VirtualFree(mem, 0, 0x8000)
+
+
 def thunks(hook, proc, raw, size, last, nxt=None, get=None, dwp=None):
     # FastInput, x64 stubs so mouse moves never enter Python: HOOKPROC at 0 (55 bytes: messages other than the
     # left/right buttons and the wheel go straight to CallNextHookEx(NULL, ...); the wheel too while stub_wheel
@@ -257,16 +322,9 @@ def thunks(hook, proc, raw, size, last, nxt=None, get=None, dwp=None):
     # jumps to hook / proc. Then the
     # unwind data of the WndProc frame (sub rsp,0x48 at 84 .. its final jmp at 266), registered with
     # RtlAddFunctionTable. Returns (HOOKPROC, WNDPROC, region for free_thunks); None = not x64 / failed
-    import sys
-    if sys.maxsize < 2 ** 32 or "AMD64" not in sys.version:
+    if not _x64():
         return None
-    k = kernel32
-    _sig(k.VirtualAlloc, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, w.DWORD, w.DWORD)
-    _sig(k.VirtualProtect, w.BOOL, ctypes.c_void_p, ctypes.c_size_t, w.DWORD, P(w.DWORD))
-    _sig(k.VirtualFree, w.BOOL, ctypes.c_void_p, ctypes.c_size_t, w.DWORD)
-    _sig(k.FlushInstructionCache, w.BOOL, w.HANDLE, ctypes.c_void_p, ctypes.c_size_t)
-    _sig(k.RtlAddFunctionTable, w.BOOLEAN, ctypes.c_void_p, w.DWORD, ctypes.c_uint64)
-    _sig(k.RtlDeleteFunctionTable, w.BOOLEAN, ctypes.c_void_p)
+    _exec_apis()
     _sig(user32.SetWindowLongPtrW, LRESULT, w.HWND, ctypes.c_int, WNDPROC)
     _sig(user32.GetWindowLongPtrW, ctypes.c_void_p, w.HWND, ctypes.c_int)
     code = bytes.fromhex(
@@ -278,17 +336,8 @@ def thunks(hook, proc, raw, size, last, nxt=None, get=None, dwp=None):
         "4c8b4c2440 4883c448 ffe0 0104010004820000 54000000 0a010000 0c010000".format(*map(_q, (
             hook, nxt or user32.CallNextHookEx, proc, ctypes.pointer(raw), ctypes.pointer(size),
             get or user32.GetRawInputData, ctypes.pointer(last), dwp or user32.DefWindowProcW))))
-    mem = k.VirtualAlloc(None, len(code), 0x3000, 0x04)   # (MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
-    if not mem:
-        return None
-    ctypes.memmove(mem, code, len(code))
-    old = w.DWORD()
-    if not k.VirtualProtect(mem, len(code), 0x20, ctypes.byref(old)) or not k.RtlAddFunctionTable(
-            mem + FUNC_TABLE, 1, mem):   # (PAGE_EXECUTE_READ)
-        k.VirtualFree(mem, 0, 0x8000)   # (MEM_RELEASE)
-        return None
-    k.FlushInstructionCache(-1, mem, len(code))
-    return HOOKPROC(mem), WNDPROC(mem + 64), mem
+    mem = _executable(code, FUNC_TABLE)
+    return (HOOKPROC(mem), WNDPROC(mem + 64), mem) if mem else None
 
 
 STUB_WHEEL_AT = 8   # the hook stub's `cmp eax, 9` immediate (WM_MOUSEWHEEL - 0x201); 0x7F never matches

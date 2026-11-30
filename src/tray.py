@@ -18,14 +18,17 @@ def _settings_window():
     return _sw
 
 CLASS = "AmbiMouse.Main"
+ICLASS = "AmbiMouse.Input"          # the input thread's window: raw input, timers, the hook's WM_SEND
 MUTEX = "AmbiMouse_SingleInstance"
 MARK = 0xA3B1A3B1                   # dwExtraInfo of our own SendInput events (raw input keeps 32 bits)
 WM_TRAY = n.WM_APP + 1
-WM_SEND = n.WM_APP + 2              # hook resolved events: sent from the window, not inside the hook
+WM_SEND = n.WM_APP + 2              # the hook resolved events (given to the Sender, or sent from the window)
 WM_UNREACHABLE = n.WM_APP + 3       # the chosen settings folder can't be reached: told once after start
 WM_INPUT_FAILED = n.WM_APP + 4      # the hook or raw input couldn't be set up (wParam = error): told
 WM_TEST_COMMAND = n.WM_APP + 5      # test mode only: a menu command by ID (wParam), as if picked in the tray menu
 WM_UPDATE_FAILED = n.WM_APP + 6     # the last Update Now failed: told once after start
+WM_CALL = n.WM_APP + 7              # (sent to the input window) run TrayApp._call on the input thread
+WM_LOOP = n.WM_APP + 8              # (posted to the input window) its message loop changes (Machine-code Input)
 UPDATE_NOTE = os.path.join(".update", "updateFailed.txt")   # (in the data folder: selfupdate.STAGE)
 UPDATE_FAILED_TEXT = "The last update failed: {0}"
 UPDATE_KEPT_TEXT = "Files that couldn't be put back are in:\n{0}"
@@ -49,7 +52,88 @@ def now_ms():
     return time.monotonic() * 1000.0
 
 
+sender = None   # the Sender while the app runs (main); None = sent at once on the calling thread (tests)
+
+
 def send(events):
+    if sender is not None:
+        sender.put(events)
+    else:
+        send_input(events)
+
+
+class Sender:
+    # SendInput on its own thread: SendInput returns only once Windows has run the event through every low-level
+    # hook, ours too, so the hook's thread never waits in it (it stalled the hook and the window: lagging scrolls,
+    # clicks held for seconds). One queue: events go out in the order they were resolved. Started on first use
+    def __init__(self):
+        import _thread
+        self._thread = _thread
+        self._lock = _thread.allocate_lock()
+        self._wake = _thread.allocate_lock()   # held while the thread may wait; released once per wait
+        self._wake.acquire()
+        self._done = None      # held while the thread runs
+        self.count = 0         # events given and not yet through SendInput (0: a click can pass untouched)
+        self._queue = []
+        self._waiting = False
+        self._closed = False
+
+    def put(self, events):
+        if not events:
+            return
+        with self._lock:
+            if not self._closed:
+                self._queue += events
+                self.count += len(events)
+                if self._done is None:
+                    self._done = self._thread.allocate_lock()
+                    self._done.acquire()
+                    self._thread.start_new_thread(self._run, ())
+                elif self._waiting:
+                    self._waiting = False
+                    self._wake.release()
+                return
+        send_input(events)   # (closed: nobody left to send them)
+
+    def close(self, timeout=2.0):
+        # what is queued still goes out (held buttons let go before the process ends)
+        with self._lock:
+            self._closed = True
+            done = self._done
+            if self._waiting:
+                self._waiting = False
+                self._wake.release()
+        if done is not None and done.acquire(timeout=timeout):
+            done.release()
+
+    def _run(self):
+        try:
+            try:
+                n.kernel32.SetThreadPriority(n.kernel32.GetCurrentThread(), n.THREAD_PRIORITY_HIGHEST)
+            except Exception:
+                pass
+            lock = self._lock
+            while True:
+                with lock:
+                    batch, self._queue = self._queue, []
+                    if not batch:
+                        if self._closed:
+                            return
+                        self._waiting = True
+                if batch:
+                    try:
+                        send_input(batch)
+                    except Exception:   # (never fatal: the next events still go out)
+                        pass
+                    with lock:   # (SendInput returned: they went through the hooks, ahead of what comes next)
+                        self.count -= len(batch)
+                else:
+                    self._wake.acquire()
+        finally:
+            self._done.release()
+
+
+def send_input(events):
     if not events:
         return
     arr = (n.INPUT * len(events))()
@@ -112,7 +196,12 @@ def build_menu(listed, inverted, paused, last_device, remote, none_attached=None
 
 
 class TrayApp:
-    def __init__(self):
+    # input_thread (the app): the hook, raw input, their timers, the FastInput stubs and the resends live on a
+    # thread of their own with their own window (`ihwnd`), so nothing the tray thread waits on (menu, Settings,
+    # boxes, COM / text services) can hold up clicks. The tray thread changes input state only through `_in`
+    # (SendMessage: it waits for the input thread; the input thread only ever POSTS to the tray thread, so they
+    # can't deadlock). Without it (tests): one thread, ihwnd = hwnd
+    def __init__(self, input_thread=False):
         self.swapper = Swapper()
         self.swapper.inverted, self.swapper.paused = settings.load()
         self.swapper.scroll = settings.set_of(settings.get("ScrollInverted"))
@@ -144,14 +233,23 @@ class TrayApp:
         self._stub_wheel = True      # the FastInput hook stub sends the wheel to Python (as built)
         # set before CreateWindowExW: the window gets messages while being created
         self.taskbar_created = n.user32.RegisterWindowMessageW("TaskbarCreated")
-        self.hwnd = None
+        self.hwnd = self.ihwnd = None
+        self._ithread = None         # the input thread's id (None: one thread)
+        self._call = self._called = None
+        self._ierr = 0
+        self._loop = None            # the input thread's message loop: native (Machine-code Input) or None = Python
+        self._loop_fn = self._loop_mem = None   # the native loop, built on first use (mem False = failed)
         wc = n.WNDCLASSW(lpfnWndProc=self._wndproc, hInstance=self.hinst, lpszClassName=CLASS)
         n.user32.RegisterClassW(ctypes.byref(wc))
         self.hwnd = n.user32.CreateWindowExW(0, CLASS, "AmbiMouse", 0, 0, 0, 0, 0, None, None, self.hinst, None)
         if not self.hwnd:
             raise ctypes.WinError(ctypes.get_last_error())
-        self._apply_fast()
-        self._sync_input()
+        if input_thread:
+            self._start_input()
+        else:
+            self.ihwnd = self.hwnd
+        self._in(self._apply_fast)
+        self._in(self._sync_input)
         self._icon(n.NIM_ADD)
         try:
             startup.refresh()
@@ -164,6 +262,94 @@ class TrayApp:
             n.user32.PostMessageW(self.hwnd, WM_UNREACHABLE, 0, 0)
         if os.path.isfile(os.path.join(datafolder.current(), UPDATE_NOTE)):   # (selfupdate only loaded then)
             n.user32.PostMessageW(self.hwnd, WM_UPDATE_FAILED, 0, 0)
+
+    # ---- input thread ----
+    def _start_input(self):
+        import _thread
+        ready, self._idone = _thread.allocate_lock(), _thread.allocate_lock()
+        ready.acquire()
+        self._idone.acquire()
+        wc = n.WNDCLASSW(lpfnWndProc=self._wndproc, hInstance=self.hinst, lpszClassName=ICLASS)
+        n.user32.RegisterClassW(ctypes.byref(wc))
+        _thread.start_new_thread(self._input_main, (ready,))
+        ready.acquire()
+        if not self.ihwnd:
+            raise ctypes.WinError(self._ierr or 1)
+
+    def _input_main(self, ready):
+        try:
+            try:
+                n.kernel32.SetThreadPriority(n.kernel32.GetCurrentThread(), n.THREAD_PRIORITY_HIGHEST)
+            except Exception:   # (never fatal)
+                pass
+            self._ithread = n.kernel32.GetCurrentThreadId()
+            self.ihwnd = n.user32.CreateWindowExW(0, ICLASS, "AmbiMouse Input", 0, 0, 0, 0, 0, None, None,
+                                                  self.hinst, None)
+            self._ierr = ctypes.get_last_error()
+        finally:
+            ready.release()
+        try:
+            if self.ihwnd:
+                msg = w.MSG()
+                ref, addr = ctypes.byref(msg), ctypes.addressof(msg)
+                get, dispatch = n.user32.GetMessageW, n.user32.DispatchMessageW
+                running = True
+                while running:   # (WM_LOOP ends the loop in use: the other one starts)
+                    loop = self._loop
+                    if loop is not None:
+                        running = loop(addr) == 1
+                        continue
+                    while True:
+                        if get(ref, None, 0, 0) <= 0:
+                            running = False
+                            break
+                        if msg.message == WM_LOOP:
+                            break
+                        dispatch(ref)
+        finally:
+            try:
+                if self._loop_mem:   # (the loop has returned: nothing runs in it)
+                    n.free_loop(self._loop_mem)
+                    self._loop_mem = False
+            finally:
+                self._idone.release()
+
+    def _use_loop(self, on):
+        # (input thread) Machine-code Input also runs the input thread's message loop natively; any failure →
+        # the Python loop (never retried). The loop in use ends at WM_LOOP and the wanted one starts
+        if self._ithread is None:
+            return
+        if on and self._loop_mem is None:
+            built = None
+            try:
+                built = n.message_loop(WM_LOOP)
+            except Exception:
+                pass
+            self._loop_fn, self._loop_mem = built or (None, False)
+        want = self._loop_fn if on else None
+        if want is not self._loop:
+            self._loop = want
+            n.user32.PostMessageW(self.ihwnd, WM_LOOP, 0, 0)
+
+    def _in(self, fn, *args):
+        # fn on the input thread (the tray thread waits for it); at once when already there or with one thread
+        if self._ithread is None or n.kernel32.GetCurrentThreadId() == self._ithread:
+            return fn(*args)
+        self._call, self._called = (fn, args), None
+        n.user32.SendMessageW(self.ihwnd, WM_CALL, 0, 0)
+        done, self._called = self._called, None
+        if done is None:   # (the input thread is gone)
+            return None
+        if done[0]:
+            return done[1]
+        raise done[1]
+
+    def _stop_input(self):
+        # (threaded) its window destroyed on its own thread, which then ends; waited for (held buttons sent)
+        if self._ithread is not None and self.ihwnd:
+            self._in(n.user32.DestroyWindow, self.ihwnd)
+            if self._idone.acquire(timeout=2.0):
+                self._idone.release()
 
     # ---- input ----
     def _sync_input(self):
@@ -182,7 +368,7 @@ class TrayApp:
             self._set_stub_wheel(wheel)
         need = s.active or busy
         if need and not self.hook:
-            rid = n.RAWINPUTDEVICE(1, 2, n.RIDEV_INPUTSINK | n.RIDEV_DEVNOTIFY, self.hwnd)
+            rid = n.RAWINPUTDEVICE(1, 2, n.RIDEV_INPUTSINK | n.RIDEV_DEVNOTIFY, self.ihwnd)
             if not n.user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(rid)):
                 self._tell_input_failed(ctypes.get_last_error())
                 return
@@ -228,11 +414,12 @@ class TrayApp:
             self._fast_due = fast   # (re-hooking mid-click could lose its up: switched at the next idle point)
             return fast
         self._fast_due = None
+        self._use_loop(fast)
         procs = self._fast[:2] if fast else self._py
         if procs[0] is self._hookproc:
             return fast
         self._hookproc, self._wndproc = procs
-        n.user32.SetWindowLongPtrW(self.hwnd, n.GWLP_WNDPROC, procs[1])
+        n.user32.SetWindowLongPtrW(self.ihwnd, n.GWLP_WNDPROC, procs[1])
         if self.hook:   # (removed first: both installed at once would see an event twice)
             n.user32.UnhookWindowsHookEx(self.hook)
             self._hook_on()
@@ -248,7 +435,7 @@ class TrayApp:
         # a window proc that couldn't be restored keeps its page)
         if self._fast:
             self.set_fast(False)
-            if n.user32.GetWindowLongPtrW(self.hwnd, n.GWLP_WNDPROC) == ctypes.cast(self._py[1], ctypes.c_void_p).value:
+            if n.user32.GetWindowLongPtrW(self.ihwnd, n.GWLP_WNDPROC) == ctypes.cast(self._py[1], ctypes.c_void_p).value:
                 n.free_thunks(self._fast[2])
         self._fast = False
 
@@ -270,6 +457,8 @@ class TrayApp:
         s, post, clock = self.swapper, n.user32.PostMessageW, time.monotonic
         wheel_now = self.swapper._wheel_now
         injected = n.LLMHF_INJECTED | n.LLMHF_LOWER_IL_INJECTED
+        put = sender.put if sender is not None else None   # (straight to the sender thread: no wait for WM_SEND)
+        snd = sender
 
         def hook(code, wparam, lparam):
             if wparam in msgs and code == 0:
@@ -280,11 +469,17 @@ class TrayApp:
                             down = data_at(lparam + 8).value >> 16
                             # decided at once (no clock needed) unless a click before it is still pending
                             swallow, out = s.hook(button, down, clock() * 1000.0) if s.pending else wheel_now(down)
-                        else:
-                            swallow, out = s.hook(button, down, clock() * 1000.0)
+                        else:   # (a click of an unswapped mouse passes untouched when nothing of ours is ahead)
+                            swallow, out = s.hook(button, down, clock() * 1000.0,
+                                                  not self.outbox and (snd is None or not snd.count))
+                            if not swallow and not s.active:
+                                post(self.ihwnd, WM_SEND, 0, 0)   # (the window then drops what isn't needed)
                         if out:
-                            self.outbox += out
-                            post(self.hwnd, WM_SEND, 0, 0)
+                            if put is not None:
+                                put(out)
+                            else:
+                                self.outbox += out
+                            post(self.ihwnd, WM_SEND, 0, 0)   # (the window then checks what input is needed)
                         if s.pending:
                             self._arm_timer()
                         if swallow:
@@ -351,7 +546,7 @@ class TrayApp:
         # checked now and again RECHECK_MS later (the broadcast can come before the list changes)
         if self.swapper.held:
             self._devices_changed()
-            n.user32.SetTimer(self.hwnd, RECHECK_TIMER, RECHECK_MS, None)
+            n.user32.SetTimer(self.ihwnd, RECHECK_TIMER, RECHECK_MS, None)
 
     def _take_outbox(self):
         out, self.outbox = self.outbox, []
@@ -359,13 +554,13 @@ class TrayApp:
 
     def _arm_timer(self):
         if not self.timer_on:
-            n.user32.SetTimer(self.hwnd, EXPIRE_TIMER, EXPIRE_TICK_MS, None)
+            n.user32.SetTimer(self.ihwnd, EXPIRE_TIMER, EXPIRE_TICK_MS, None)
             self.timer_on = True
 
     def _on_timer(self):
         send(self._take_outbox() + self.swapper.expire(now_ms()))
         if not self.swapper.pending:
-            n.user32.KillTimer(self.hwnd, EXPIRE_TIMER)
+            n.user32.KillTimer(self.ihwnd, EXPIRE_TIMER)
             self.timer_on = False
             self._sync_input()
 
@@ -390,12 +585,12 @@ class TrayApp:
             attached = self._last_listed
         else:
             self._last_listed = attached
-            send(self._take_outbox() + s.release_absent({dev for dev, _ in attached}))
+            self._in(self._release_absent, {dev for dev, _ in attached})
         ids = {dev for dev, _ in attached}
         # swapped mice not connected stay listed, so they can be unticked
         listed = attached + mice.absent_labels(sorted(s.inverted - ids))
         self._input_failed = False   # (opening the menu retries, and may tell again)
-        self._sync_input()
+        self._in(self._sync_input)
         menu = build_menu(listed, s.inverted, s.paused, s.last_device,
                           bool(n.user32.GetSystemMetrics(n.SM_REMOTESESSION)), not attached)
         self._tracking = True
@@ -452,17 +647,34 @@ class TrayApp:
 
     def set_scroll(self, dev, on):
         s = self.swapper
-        s.scroll = (s.scroll | {dev}) if on else (s.scroll - {dev})
+        self._in(self._set_scroll, dev, on)
         settings.set("ScrollInverted", s.scroll)
-        self._sync_input()
         return dev in s.scroll
+
+    def _set_scroll(self, dev, on):
+        s = self.swapper
+        s.scroll = (s.scroll | {dev}) if on else (s.scroll - {dev})
+        self._sync_input()
 
     def _toggle_mouse(self, dev):
         s = self.swapper
-        s.inverted ^= {dev}
+        self._in(self._toggle, dev)
         settings.save(s.inverted, s.paused)
-        self._sync_input()
         return dev in s.inverted
+
+    def _toggle(self, dev):
+        self.swapper.inverted ^= {dev}
+        self._sync_input()
+
+    def _release_absent(self, present):
+        send(self._take_outbox() + self.swapper.release_absent(present))
+
+    def _pause(self):
+        self.swapper.paused = not self.swapper.paused
+        self._sync_input()
+
+    def set_fast_now(self, on):   # (Settings' Machine-code Input checkbox: on the input thread)
+        return self._in(self.set_fast, on)
 
     def _command(self, cmd, listed):
         s = self.swapper
@@ -470,11 +682,10 @@ class TrayApp:
             self._toggle_mouse(listed[cmd - ID_MOUSE][0])   # (only if the filter missed it)
             return
         elif cmd == ID_PAUSE:
-            s.paused = not s.paused
+            self._in(self._pause)
             self._icon(n.NIM_MODIFY)
-            self._sync_input()
         elif cmd == ID_SETTINGS:
-            _settings_window().SettingsWindow.show(self.icons[False], self.folder_changed, self.set_fast, self)
+            _settings_window().SettingsWindow.show(self.icons[False], self.folder_changed, self.set_fast_now, self)
             return
         elif cmd == ID_EXIT:
             n.user32.DestroyWindow(self.hwnd)
@@ -486,70 +697,86 @@ class TrayApp:
     def folder_changed(self, keep_new):
         if keep_new:
             settings.forget()
-            self.swapper.inverted, self.swapper.paused = settings.load()
-            self.swapper.scroll = settings.set_of(settings.get("ScrollInverted"))
+            loaded = settings.load(), settings.set_of(settings.get("ScrollInverted"))
+            self._in(self._reload, *loaded)
             self._icon(n.NIM_MODIFY)
-            self._apply_fast()
-            self._sync_input()
             from . import shortcut   # (loaded: the Settings dialog is open)
             shortcut.set_enabled(bool(settings.get("StartMenu")))
         else:
             settings.write()
 
+    def _reload(self, loaded, scroll):
+        self.swapper.inverted, self.swapper.paused = loaded
+        self.swapper.scroll = scroll
+        self._apply_fast()
+        self._sync_input()
+
     # ---- window ----
     def _on_message(self, hwnd, msg, wparam, lparam):
         try:
-            if msg == n.WM_INPUT:
-                self._on_raw(lparam)
-            elif msg == n.WM_INPUT_DEVICE_CHANGE:
-                self.ids.clear()
-                self._lh.value = self._last_h = None
-            elif msg == n.WM_DEVICECHANGE and wparam == n.DBT_DEVNODES_CHANGED:
-                self._devices_changed_soon()
-            elif msg == n.WM_TIMER and wparam == RECHECK_TIMER:
-                n.user32.KillTimer(hwnd, RECHECK_TIMER)
-                self._devices_changed()
-                return 0
-            elif msg == WM_INPUT_FAILED:
-                if self._tracking or self._box_open:   # (never over the open menu or box: shown after it)
-                    self._owed_box = wparam
-                else:
-                    self._box(INPUT_FAILED_TEXT.format(wparam))
-                return 0
-            elif msg == WM_UNREACHABLE:
-                self._box(UNREACHABLE_TEXT.format(datafolder.unreachable or ""))
-                return 0
-            elif msg == WM_UPDATE_FAILED:
-                self._tell_update_failed()
-                return 0
-            elif msg == WM_TEST_COMMAND and datafolder.is_test_mode():
-                # a tray menu command by ID, posted by tests (no menu to click). Test mode only: otherwise any
-                # program could open Settings or quit the app
-                self._command(wparam, [])
-                return 0
-            elif msg == WM_SEND:
-                send(self._take_outbox())
-                if not self.swapper.active or self._fast_due is not None:
-                    self._sync_input()
-                return 0
-            elif msg == n.WM_TIMER and wparam == EXPIRE_TIMER:
-                self._on_timer()
-                return 0
-            elif msg == WM_TRAY:
-                if lparam & 0xFFFF in (n.WM_LBUTTONUP, n.WM_RBUTTONUP):
-                    self._menu()
-                return 0
-            elif msg == self.taskbar_created:
-                self._icon(n.NIM_ADD)
-            elif msg == n.WM_CLOSE or msg == n.WM_ENDSESSION and wparam:
-                n.user32.DestroyWindow(hwnd)
-                return 0
-            elif msg == n.WM_DESTROY:
-                try:
-                    self._shutdown()
-                finally:
+            if hwnd == self.ihwnd:   # the input window (with one thread, also the tray window)
+                if msg == n.WM_INPUT:
+                    self._on_raw(lparam)
+                elif msg == n.WM_INPUT_DEVICE_CHANGE:
+                    self.ids.clear()
+                    self._lh.value = self._last_h = None
+                elif msg == n.WM_DEVICECHANGE and wparam == n.DBT_DEVNODES_CHANGED:
+                    self._devices_changed_soon()
+                elif msg == n.WM_TIMER and wparam == RECHECK_TIMER:
+                    n.user32.KillTimer(hwnd, RECHECK_TIMER)
+                    self._devices_changed()
+                    return 0
+                elif msg == WM_SEND:
+                    send(self._take_outbox())
+                    if not self.swapper.active or self._fast_due is not None:
+                        self._sync_input()
+                    return 0
+                elif msg == n.WM_TIMER and wparam == EXPIRE_TIMER:
+                    self._on_timer()
+                    return 0
+                elif msg == WM_CALL and self._call is not None:
+                    (fn, args), self._call = self._call, None
+                    try:
+                        self._called = (True, fn(*args))
+                    except Exception as exc:   # (raised again on the tray thread)
+                        self._called = (False, exc)
+                    return 0
+                elif msg == n.WM_DESTROY and hwnd != self.hwnd:   # (the input thread's own window: it ends)
                     n.user32.PostQuitMessage(0)
-                return 0
+                    return 0
+            if hwnd == self.hwnd:    # the tray window
+                if msg == WM_INPUT_FAILED:
+                    if self._tracking or self._box_open:   # (never over the open menu or box: shown after it)
+                        self._owed_box = wparam
+                    else:
+                        self._box(INPUT_FAILED_TEXT.format(wparam))
+                    return 0
+                elif msg == WM_UNREACHABLE:
+                    self._box(UNREACHABLE_TEXT.format(datafolder.unreachable or ""))
+                    return 0
+                elif msg == WM_UPDATE_FAILED:
+                    self._tell_update_failed()
+                    return 0
+                elif msg == WM_TEST_COMMAND and datafolder.is_test_mode():
+                    # a tray menu command by ID, posted by tests (no menu to click). Test mode only: otherwise any
+                    # program could open Settings or quit the app
+                    self._command(wparam, [])
+                    return 0
+                elif msg == WM_TRAY:
+                    if lparam & 0xFFFF in (n.WM_LBUTTONUP, n.WM_RBUTTONUP):
+                        self._menu()
+                    return 0
+                elif msg == self.taskbar_created:
+                    self._icon(n.NIM_ADD)
+                elif msg == n.WM_CLOSE or msg == n.WM_ENDSESSION and wparam:
+                    n.user32.DestroyWindow(hwnd)
+                    return 0
+                elif msg == n.WM_DESTROY:
+                    try:
+                        self._shutdown()
+                    finally:
+                        n.user32.PostQuitMessage(0)
+                    return 0
         except Exception:
             self._fail()
         return n.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -560,15 +787,21 @@ class TrayApp:
                 _sw.SettingsWindow.close_open()
         finally:
             try:
-                if self.hook:
-                    n.user32.UnhookWindowsHookEx(self.hook)
-                    self.hook = None
-                self._free_fast()
+                self._in(self._input_shutdown)
             finally:
                 try:
-                    send(self._take_outbox() + self.swapper.flush())   # (held buttons let go whatever failed)
+                    self._stop_input()
                 finally:
                     self._icon(n.NIM_DELETE)
+
+    def _input_shutdown(self):
+        try:
+            if self.hook:
+                n.user32.UnhookWindowsHookEx(self.hook)
+                self.hook = None
+            self._free_fast()
+        finally:
+            send(self._take_outbox() + self.swapper.flush())   # (held buttons let go whatever failed)
 
     def _fail(self):
         if self.error is None:
@@ -596,9 +829,14 @@ def main():
     mutex = n.kernel32.CreateMutexW(None, False, MUTEX)
     if ctypes.get_last_error() == n.ERROR_ALREADY_EXISTS:
         return 0
-    n.keep_responsive()   # (this thread runs the mouse hook: never throttled, high priority)
-    app = TrayApp()
-    app.run()
+    n.keep_responsive()   # (never throttled; the input thread sets its own high priority)
+    global sender
+    sender = Sender()
+    try:
+        app = TrayApp(input_thread=True)
+        app.run()
+    finally:
+        sender.close()
     del mutex
     return 0
 

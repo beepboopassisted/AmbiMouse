@@ -29,7 +29,8 @@ class Swapper:
     def _holds(self, button):
         return any(h[1] == button for h in self.held)
 
-    def hook(self, button, down, tick):
+    def hook(self, button, down, tick, can_pass=False):
+        # can_pass: nothing of ours is still waiting to be sent, so letting this event through keeps the order
         if button == WHEEL and not self.pending:
             return self._wheel_now(down)
         self._prune(tick)
@@ -46,6 +47,8 @@ class Swapper:
         self.pending.clear()
         out += self._resolve(button, down, device)
         self._drop_gone()
+        if can_pass and out == [(button, down)]:   # sent as it is: passed through untouched, no copy sent
+            return False, []
         return True, out
 
     def _wheel_now(self, delta):

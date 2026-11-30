@@ -36,7 +36,10 @@ WM_NCDESTROY = 0x82
 MONITOR_DEFAULTTONEAREST = 2
 MB_OK, MB_YESNO, MB_YESNOCANCEL = 0x0, 0x4, 0x3
 MB_ICONWARNING, MB_ICONQUESTION, MB_DEFBUTTON2, MB_DEFBUTTON3 = 0x30, 0x20, 0x100, 0x200
-MB_ICONINFORMATION = 0x40
+MB_USERICON = 0x80
+IDI_INFORMATION = 32516
+WH_CBT, HCBT_ACTIVATE = 5, 5
+DWMWA_TRANSITIONS_FORCEDISABLED = 3
 BCM_GETIDEALSIZE = 0x1601
 BIF_RETURNONLYFSDIRS, BIF_NEWDIALOGSTYLE = 0x1, 0x40
 COINIT_APARTMENTTHREADED, RPC_E_CHANGED_MODE = 0x2, -2147417850
@@ -56,13 +59,11 @@ FOLDER_GLYPH = "\ue838"  # FolderOpen
 HELP_GLYPH = "\ue9ce"    # Unknown (a ? in a circle)
 HELP_W = 24
 FAST_TITLE = "Machine-code Input"
-FAST_HELP = ("With this on, AmbiMouse puts a few hundred bytes of x64 machine code in memory when it starts. "
-             "That code handles mouse moves, and scrolling that isn't reversed, without running any Python. "
-             "Only clicks and reversed scrolling go on to AmbiMouse's Python code.\n\n"
-             "The result is about 30% less CPU while you move the mouse with a mouse swapped. Nothing changes while "
-             "no mouse is swapped, because AmbiMouse doesn't watch the mouse then.\n\n"
-             "It's experimental. If the machine code can't be set up, or Windows isn't 64-bit, AmbiMouse quietly "
-             "uses its normal Python path. Turning it off removes the code.")
+FAST_HELP = ("Handles mouse moves and normal scrolling entirely in a few hundred bytes of x64 machine code, "
+             "without Python. Clicks and reversed scrolling still use Python.\n\n"
+             "Uses about 40% less CPU while a mouse is swapped; no difference otherwise.\n\n"
+             "Experimental: falls back to Python if the machine code can't be set up or Windows isn't 64-bit. "
+             "Turning it off removes the code.")
 
 STARTUP_FAIL = "Start With Windows could not be changed.\n\n{0}"
 MSG = {
@@ -75,6 +76,13 @@ MSG = {
     "moveFail": "The settings could not be moved.\n\n{0}",
     "badFolder": "Some files in this folder can't be read, so it isn't used. Choose another folder.\n\n{0}\n\n{1}",
 }
+
+
+class _MSGBOXPARAMSW(ctypes.Structure):
+    _fields_ = [("cbSize", w.UINT), ("hwndOwner", w.HWND), ("hInstance", w.HINSTANCE), ("lpszText", w.LPCWSTR),
+                ("lpszCaption", w.LPCWSTR), ("dwStyle", w.DWORD), ("lpszIcon", ctypes.c_void_p),
+                ("dwContextHelpId", ctypes.c_size_t), ("lpfnMsgBoxCallback", ctypes.c_void_p),
+                ("dwLanguageId", w.DWORD)]
 
 
 class _NMHDR(ctypes.Structure):
@@ -110,7 +118,7 @@ u, k, g = n.user32, n.kernel32, n.gdi32
 comctl32 = ctypes.WinDLL("comctl32")
 ole32 = shortcut.ole32
 P = ctypes.POINTER
-n._sig(u.SendMessageW, n.LRESULT, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+n._sig(u.MessageBoxIndirectW, ctypes.c_int, P(_MSGBOXPARAMSW))
 n._sig(u.SetWindowPos, w.BOOL, w.HWND, w.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.UINT)
 n._sig(u.ShowWindow, w.BOOL, w.HWND, ctypes.c_int)
 n._sig(u.SetFocus, w.HWND, w.HWND)
@@ -193,6 +201,44 @@ def _font(dpi, bold=False, face="Segoe UI", pt=9.0):
 
 def message_box(owner, text, flags):
     return u.MessageBoxW(owner, text, CAPTION, flags)
+
+
+_dwm = None
+
+
+def _no_transitions(hwnd):
+    global _dwm
+    if _dwm is None:
+        _dwm = ctypes.WinDLL("dwmapi")
+        n._sig(_dwm.DwmSetWindowAttribute, ctypes.c_long, w.HWND, w.DWORD, ctypes.c_void_p, w.DWORD)
+    on = w.BOOL(1)
+    return _dwm.DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ctypes.byref(on), ctypes.sizeof(on))
+
+
+def info_box(owner, text, title):
+    # the information icon WITHOUT its sound: Windows plays one for MB_ICONINFORMATION, none for MB_USERICON
+    # (the same system icon; measured on the speakers). Shown at once: Windows' fade-and-zoom opening of a box
+    # bigger than Settings read as a flicker, so a CBT hook of this thread turns it off as the box is activated
+    # (before it shows)
+    done = []
+
+    def cbt(code, wp, lp):
+        if code == HCBT_ACTIVATE and not done:
+            done.append(wp)
+            try:
+                _no_transitions(wp)
+            except Exception:   # (never fatal: the box opens with the animation)
+                pass
+        return u.CallNextHookEx(None, code, wp, lp)
+    proc = n.HOOKPROC(cbt)
+    hook = u.SetWindowsHookExW(WH_CBT, proc, None, n.kernel32.GetCurrentThreadId())
+    try:
+        p = _MSGBOXPARAMSW(ctypes.sizeof(_MSGBOXPARAMSW), owner, None, text, title, MB_OK | MB_USERICON,
+                           IDI_INFORMATION, 0, None, 0)
+        return u.MessageBoxIndirectW(ctypes.byref(p))
+    finally:
+        if hook:
+            u.UnhookWindowsHookEx(hook)
 
 
 def pick_folder(owner, title):
@@ -570,7 +616,7 @@ class SettingsWindow:
                 settings.set("ShowAdvanced", on)
                 self._show_advanced(on)
             elif cid == ID_FAST_HELP and code == 0:
-                u.MessageBoxW(self.hwnd, FAST_HELP, FAST_TITLE, MB_OK | MB_ICONINFORMATION)
+                info_box(self.hwnd, FAST_HELP, FAST_TITLE)
             elif cid == ID_FAST and code == 0:
                 on = self.checked(ID_FAST)
                 if self.on_fast:   # (stored and shown: what took effect)

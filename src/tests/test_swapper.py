@@ -117,6 +117,51 @@ class SwapperTest(unittest.TestCase):
         self.assertTrue(self.s.hook(RIGHT, True, 0)[0])
 
 
+class PassThroughTest(unittest.TestCase):
+    """Raw input first: an unswapped mouse's click passes untouched (no copy sent) when nothing is ahead of it."""
+
+    def setUp(self):
+        self.s = Swapper()
+        self.s.inverted = {A}
+
+    def raw_first(self, device, button, down, can_pass=True):
+        self.s.raw(device, button, down, 0)
+        return self.s.hook(button, down, 0, can_pass)
+
+    def test_unswapped_click_passes(self):
+        self.assertEqual(self.raw_first(B, LEFT, True), (False, []))
+        self.assertEqual(len(self.s.held), 1)                       # (still known: its up must match)
+        self.assertEqual(self.raw_first(B, LEFT, False), (False, []))
+        self.assertEqual(self.s.held, [])
+
+    def test_not_when_something_is_ahead(self):
+        self.assertEqual(self.raw_first(B, LEFT, True, can_pass=False), (True, [(LEFT, True)]))
+        self.assertEqual(self.raw_first(B, LEFT, False, can_pass=False), (True, [(LEFT, False)]))
+
+    def test_swapped_mouse_still_sends_the_other_button(self):
+        self.assertEqual(self.raw_first(A, LEFT, True), (True, [(RIGHT, True)]))
+        self.assertEqual(self.raw_first(A, LEFT, False), (True, [(RIGHT, False)]))
+
+    def test_swapped_mid_click_its_up_still_passes(self):
+        self.raw_first(B, LEFT, True)
+        self.s.inverted.add(B)
+        self.assertEqual(self.raw_first(B, LEFT, False), (False, []))   # (the up matches the down it let through)
+        self.assertEqual(self.s.held, [])
+
+    def test_hook_first_still_waits(self):
+        self.assertEqual(self.s.hook(LEFT, True, 0, True), (True, []))  # (mouse unknown yet: held back)
+        self.assertEqual(self.s.raw(B, LEFT, True, 0), [(LEFT, True)])
+
+    def test_older_pending_click_means_a_copy(self):
+        self.s.hook(RIGHT, True, 0, True)                                # pending, mouse unknown
+        self.assertEqual(self.raw_first(B, LEFT, True), (True, [(RIGHT, True), (LEFT, True)]))
+
+    def test_a_lost_up_is_released_first(self):
+        self.raw_first(B, LEFT, True)
+        self.s.inverted.add(B)                                           # another down of B: the first one's up
+        self.assertEqual(self.raw_first(B, LEFT, True), (True, [(LEFT, False), (RIGHT, True)]))   # never came
+
+
 class MiceTest(unittest.TestCase):
     def test_instance_id(self):
         path = "\\\\?\\HID#VID_AAAA&PID_0001&MI_01#8&abc&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"
