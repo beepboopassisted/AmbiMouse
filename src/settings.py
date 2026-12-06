@@ -2,7 +2,8 @@ import os
 
 from . import datafolder
 
-DEFAULTS = {"Inverted": [], "ScrollInverted": [], "Paused": False, "ShowAdvanced": False, "FastInput": False, "StartMenu": False}
+DEFAULTS = {"Inverted": [], "ScrollInverted": [], "Paused": False, "ShowAdvanced": False, "FastInput": False, "StartMenu": False,
+            "ShowConsole": False}
 _data = None
 
 
@@ -16,7 +17,7 @@ def _clean(raw):
         ids = raw.get(name)
         if isinstance(ids, list):
             data[name] = sorted({str(x).upper() for x in ids})
-    for name in ("Paused", "ShowAdvanced", "FastInput", "StartMenu"):
+    for name in ("Paused", "ShowAdvanced", "FastInput", "StartMenu", "ShowConsole"):
         if isinstance(raw.get(name), bool):
             data[name] = raw[name]
     return data

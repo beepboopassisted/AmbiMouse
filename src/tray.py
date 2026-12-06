@@ -1,9 +1,10 @@
 import ctypes
 import os
+import sys
 import time
 from ctypes import wintypes as w
 
-from . import datafolder, settings, startup
+from . import console, datafolder, settings, startup
 from . import native as n
 from .swapper import LEFT, RIGHT, WHEEL, Swapper
 
@@ -29,6 +30,7 @@ WM_TEST_COMMAND = n.WM_APP + 5      # test mode only: a menu command by ID (wPar
 WM_UPDATE_FAILED = n.WM_APP + 6     # the last Update Now failed: told once after start
 WM_CALL = n.WM_APP + 7              # (sent to the input window) run TrayApp._call on the input thread
 WM_LOOP = n.WM_APP + 8              # (posted to the input window) its message loop changes (Machine-code Input)
+WM_CONSOLE_CLOSED = n.WM_APP + 9    # (posted by the console's watcher thread) Show Console closed from its own window
 UPDATE_NOTE = os.path.join(".update", "updateFailed.txt")   # (in the data folder: selfupdate.STAGE)
 UPDATE_FAILED_TEXT = "The last update failed: {0}"
 UPDATE_KEPT_TEXT = "Files that couldn't be put back are in:\n{0}"
@@ -262,6 +264,16 @@ class TrayApp:
             n.user32.PostMessageW(self.hwnd, WM_UNREACHABLE, 0, 0)
         if os.path.isfile(os.path.join(datafolder.current(), UPDATE_NOTE)):   # (selfupdate only loaded then)
             n.user32.PostMessageW(self.hwnd, WM_UPDATE_FAILED, 0, 0)
+        hwnd = self.hwnd
+        console.on_closed = lambda: n.user32.PostMessageW(hwnd, WM_CONSOLE_CLOSED, 0, 0)
+        from . import __version__
+        v = sys.version_info
+        console.log(f"AmbiMouse {__version__} started (PID {os.getpid()}, Python {v.major}.{v.minor}.{v.micro}).")
+        s = self.swapper
+        console.log(f"Swapped: {', '.join(sorted(s.inverted)) or 'none'}{' (Paused)' if s.paused else ''}; "
+                    f"Machine-code Input: {'on' if self._fast else 'off'}.")
+        if settings.get("ShowConsole"):
+            console.open_console()
 
     # ---- input thread ----
     def _start_input(self):
@@ -440,6 +452,7 @@ class TrayApp:
         self._fast = False
 
     def _tell_input_failed(self, err):
+        console.log(f"Swapping can't be set up right now (error {err}).")
         if not self._input_failed:
             self._input_failed = True
             n.user32.PostMessageW(self.hwnd, WM_INPUT_FAILED, err, 0)
@@ -539,7 +552,10 @@ class TrayApp:
             return
         present = n.attached_ids()
         if present is not None:   # (unknown: keep holding)
-            send(self._take_outbox() + s.release_absent(present))
+            gone = s.release_absent(present)
+            if gone:
+                console.log("A mouse went away with a button held: let go.")
+            send(self._take_outbox() + gone)
         self._sync_input()
 
     def _devices_changed_soon(self):
@@ -649,6 +665,7 @@ class TrayApp:
         s = self.swapper
         self._in(self._set_scroll, dev, on)
         settings.set("ScrollInverted", s.scroll)
+        console.log(f"Invert Scrolling {dev}: {'on' if dev in s.scroll else 'off'}.")
         return dev in s.scroll
 
     def _set_scroll(self, dev, on):
@@ -660,6 +677,7 @@ class TrayApp:
         s = self.swapper
         self._in(self._toggle, dev)
         settings.save(s.inverted, s.paused)
+        console.log(f"{dev}: {'swapped' if dev in s.inverted else 'not swapped'}.")
         return dev in s.inverted
 
     def _toggle(self, dev):
@@ -674,7 +692,9 @@ class TrayApp:
         self._sync_input()
 
     def set_fast_now(self, on):   # (Settings' Machine-code Input checkbox: on the input thread)
-        return self._in(self.set_fast, on)
+        now = self._in(self.set_fast, on)
+        console.log(f"Machine-code Input: {'on' if now else 'off'}{'' if now == on else ' (could not be set up)'}.")
+        return now
 
     def _command(self, cmd, listed):
         s = self.swapper
@@ -684,6 +704,7 @@ class TrayApp:
         elif cmd == ID_PAUSE:
             self._in(self._pause)
             self._icon(n.NIM_MODIFY)
+            console.log("Paused." if s.paused else "Swapping again (Pause off).")
         elif cmd == ID_SETTINGS:
             _settings_window().SettingsWindow.show(self.icons[False], self.folder_changed, self.set_fast_now, self)
             return
@@ -695,6 +716,7 @@ class TrayApp:
         settings.save(s.inverted, s.paused)
 
     def folder_changed(self, keep_new):
+        console.log(f"Settings folder: {datafolder.current()} ({'its own settings' if keep_new else 'settings moved there'}).")
         if keep_new:
             settings.forget()
             loaded = settings.load(), settings.set_of(settings.get("ScrollInverted"))
@@ -702,6 +724,9 @@ class TrayApp:
             self._icon(n.NIM_MODIFY)
             from . import shortcut   # (loaded: the Settings dialog is open)
             shortcut.set_enabled(bool(settings.get("StartMenu")))
+            show = bool(settings.get("ShowConsole"))   # (that folder's Show Console)
+            if console.is_open() != show and console.set_enabled(show) != show:
+                settings.set("ShowConsole", False)
         else:
             settings.write()
 
@@ -757,6 +782,12 @@ class TrayApp:
                 elif msg == WM_UPDATE_FAILED:
                     self._tell_update_failed()
                     return 0
+                elif msg == WM_CONSOLE_CLOSED:
+                    if console.closed_by_user():   # (closed from its own window: the setting turns off)
+                        settings.set("ShowConsole", False)
+                        if _sw is not None and _sw.SettingsWindow.current is not None:
+                            _sw.SettingsWindow.current.refresh_options()
+                    return 0
                 elif msg == WM_TEST_COMMAND and datafolder.is_test_mode():
                     # a tray menu command by ID, posted by tests (no menu to click). Test mode only: otherwise any
                     # program could open Settings or quit the app
@@ -792,7 +823,11 @@ class TrayApp:
                 try:
                     self._stop_input()
                 finally:
-                    self._icon(n.NIM_DELETE)
+                    try:
+                        self._icon(n.NIM_DELETE)
+                    finally:
+                        console.log("AmbiMouse exited.")
+                        console.close_console(app_exiting=True)
 
     def _input_shutdown(self):
         try:
@@ -807,6 +842,7 @@ class TrayApp:
         if self.error is None:
             import traceback
             self.error = traceback.format_exc()
+            console.log("Error:\n" + self.error.rstrip())
             n.user32.PostMessageW(self.hwnd, n.WM_CLOSE, 0, 0)
 
     def run(self):
@@ -830,6 +866,7 @@ def main():
     if ctypes.get_last_error() == n.ERROR_ALREADY_EXISTS:
         return 0
     n.keep_responsive()   # (never throttled; the input thread sets its own high priority)
+    console.capture_output()   # (print and tracebacks reach Show Console's log)
     global sender
     sender = Sender()
     try:

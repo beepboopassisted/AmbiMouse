@@ -484,7 +484,7 @@ class LazyImportTest(unittest.TestCase):
         # a real start: TrayApp built (no settings file: nothing swapped), then destroyed; tray icon stubbed
         code = ("import sys; sys.path.insert(0, sys.argv[1]); import src.app, src.tray as t; from src import native as n; "
                 "n.shell32.Shell_NotifyIconW = lambda *a: 1; app = t.TrayApp(); n.user32.DestroyWindow(app.hwnd); "
-                "print(' '.join(sorted(m for m in ('json', 're', 'shutil', 'traceback', 'uuid', 'subprocess', 'collections', "
+                "print(' '.join(sorted(m for m in ('json', 're', 'shutil', 'traceback', 'uuid', 'subprocess', 'collections', 'queue', 'threading', "
                 "'src.settings_window', 'src.menu_keep', 'src.mice', 'src.shortcut') if m in sys.modules)))")
         with tempfile.TemporaryDirectory() as data:
             out = subprocess.run([sys.executable] + startup.FLAGS.split() + ["-c", code, os.path.abspath(repo)],
@@ -693,6 +693,26 @@ class ShortcutTest(unittest.TestCase):
         self.assertEqual(dialog(False, False)[:2], (False, False))   # off with nothing to start: greyed
         self.assertEqual(dialog(True, False)[:2], (True, True))      # on: can still be turned off
         self.assertEqual(dialog(False, True, manage=False)[:2], (False, False))   # test mode
+
+    def test_a_line_above_show_advanced(self):
+        # as DisplayDesktop's: an etched line, as wide as the rows, centered in the gap above Show Advanced
+        def rect(h):
+            r = ctypes.wintypes.RECT()
+            sw.u.GetWindowRect(h, ctypes.byref(r))
+            return r
+        with mock.patch.object(startup, "enabled", lambda: False):
+            win = sw.SettingsWindow.show()
+        try:
+            line, menu, adv = (rect(win.controls[c]) for c in (sw.ID_RULE_ADVANCED, sw.ID_START_MENU, sw.ID_ADVANCED))
+            self.assertEqual(sw.u.GetWindowLongW(win.controls[sw.ID_RULE_ADVANCED], -16) & 0x1F, sw.SS_ETCHEDHORZ)
+            self.assertEqual((line.left, line.bottom - line.top), (menu.left, 2))
+            self.assertLessEqual(menu.right - line.right, 2, "as wide as the rows (an etched line draws 2 px short)")
+            self.assertLessEqual(menu.bottom, line.top)
+            self.assertLessEqual(line.bottom, adv.top)
+            self.assertLessEqual(abs((line.top - menu.bottom) - (adv.top - line.bottom)), 1, "in the middle")
+            self.assertNotIn(sw.ID_RULE_ADVANCED, sw.IN_BOX, "shown with Advanced hidden too")
+        finally:
+            sw.SettingsWindow.close_open()
 
     def test_checkbox_shows_the_result(self):
         sc = self.sc

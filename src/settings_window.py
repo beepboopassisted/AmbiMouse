@@ -2,7 +2,7 @@ import ctypes
 import os
 from ctypes import wintypes as w
 
-from . import __version__, datafolder, settings, shortcut, startup
+from . import __version__, console, datafolder, settings, shortcut, startup
 from . import native as n
 
 REPO_URL = "https://github.com/beepboopassisted/AmbiMouse"
@@ -12,11 +12,14 @@ CAPTION = "AmbiMouse"
 ID_LINK, ID_STARTUP, ID_ADVANCED, ID_START_MENU = 101, 102, 103, 104
 ID_FOLDER_LABEL, ID_FOLDER, ID_BROWSE, ID_DEFAULT, ID_APPLY, ID_FAST = 108, 109, 110, 111, 112, 113
 ID_FAST_HELP = 116       # the ? after Machine-code Input: what it does (FAST_HELP)
-IN_BOX = (ID_FOLDER_LABEL, ID_FOLDER, ID_BROWSE, ID_DEFAULT, ID_APPLY, ID_FAST, ID_FAST_HELP)
+ID_CONSOLE = 118         # Show Console (the Advanced box's last row; setting ShowConsole): console.py
+IN_BOX = (ID_FOLDER_LABEL, ID_FOLDER, ID_BROWSE, ID_DEFAULT, ID_APPLY, ID_FAST, ID_FAST_HELP, ID_CONSOLE)
 IDOK, IDCANCEL, IDYES, IDNO = 1, 2, 6, 7
 ID_UPDATE = 114          # Check For Updates (bottom row, left; Close on its right): update_window
 UPDATE_W = 128
 ID_SCROLL = 115          # Invert Scrolling... (first row, right-aligned): scroll_window
+ID_RULE_ADVANCED = 117   # the line above Show Advanced (as DisplayDesktop's), in the middle of OPTIONS_GAP
+SS_ETCHEDHORZ = 0x10
 SCROLL_W = 128
 WS_CHILD, WS_VISIBLE, WS_TABSTOP, WS_DISABLED = 0x40000000, 0x10000000, 0x00010000, 0x08000000
 WS_CAPTION, WS_SYSMENU, WS_EX_DLGMODALFRAME, WS_EX_CLIENTEDGE = 0x00C00000, 0x00080000, 0x1, 0x200
@@ -33,6 +36,7 @@ COLOR_BTNFACE = 15
 SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 0x1, 0x4, 0x10
 SW_HIDE, SW_SHOWNA, SW_SHOW = 0, 8, 5
 WM_NCDESTROY = 0x82
+WM_ACTIVATE = 0x0006
 MONITOR_DEFAULTTONEAREST = 2
 MB_OK, MB_YESNO, MB_YESNOCANCEL = 0x0, 0x4, 0x3
 MB_ICONWARNING, MB_ICONQUESTION, MB_DEFBUTTON2, MB_DEFBUTTON3 = 0x30, 0x20, 0x100, 0x200
@@ -47,10 +51,13 @@ COINIT_APARTMENTTHREADED, RPC_E_CHANGED_MODE = 0x2, -2147417850
 # layout units: 96-DPI pixels
 WIDTH = 340
 OPTION_ROWS = 2          # checkboxes above Show Advanced: Start With Windows, Add To Start Menu
-OPTIONS_GAP = 8          # from the last option row to Show Advanced
+RULE_EXTRA = 6           # the gap widened for the line above Show Advanced (DisplayDesktop's RULE_EXTRA)
+OPTIONS_GAP = 8 + RULE_EXTRA  # from the last option row to Show Advanced (the line in its middle)
 BOX_GAP = 32             # from the top of the Show Advanced row to the box
 FAST_H = 24              # the Machine-code Input checkbox (one row)
-GROUP_HEIGHT = 14 + 54 + 28 + 10 + FAST_H + 14   # margin, folder (label, box), Default/Apply, Machine-code Input, margin
+CONSOLE_H = 24           # the Show Console checkbox (one row, 28 below Machine-code Input's)
+GROUP_HEIGHT = 14 + 54 + 28 + 10 + FAST_H + 4 + CONSOLE_H + 14   # margin, folder (label, box), Default/Apply,
+# Machine-code Input, Show Console, margin
 BROWSE_W = 36
 BOX_BORDER_PX = 1
 BOX_BORDER = 0x1818A0    # COLORREF of rgb(160, 24, 24): a deep red
@@ -431,6 +438,9 @@ class SettingsWindow:
                       ID_START_MENU, s(16), s(42 + 28), cw - s(32), s(24), font)
             self._check(ID_START_MENU, menu_on)
             gy = 42 + 28 * OPTION_ROWS + OPTIONS_GAP
+            # a line in the middle of the gap between the last option (24 high in its 28) and Show Advanced
+            self._add("STATIC", "", SS_ETCHEDHORZ, ID_RULE_ADVANCED, s(16), s(gy - (OPTIONS_GAP + 4) // 2 - 1),
+                      cw - s(32), 2, font)
             self._add("BUTTON", "Show Advanced", WS_TABSTOP | BS_AUTOCHECKBOX, ID_ADVANCED,
                       s(16), s(gy), cw - s(32), s(24), font)
             self._check(ID_ADVANCED, advanced)
@@ -459,6 +469,10 @@ class SettingsWindow:
             u.SetWindowPos(self.controls[ID_FAST], None, left, s(fast_y), fw, s(FAST_H), SWP_NOZORDER | SWP_NOACTIVATE)
             self._add("BUTTON", HELP_GLYPH if face else "?", WS_TABSTOP, ID_FAST_HELP,
                       left + fw + s(4), s(fast_y), s(HELP_W), s(HELP_W), glyphs or font)
+            # Show Console (the last row): a log of what AmbiMouse does, in a console window of its own
+            self._add("BUTTON", "Show Console", WS_TABSTOP | BS_AUTOCHECKBOX, ID_CONSOLE,
+                      left, s(fast_y + FAST_H + 4), right - left, s(CONSOLE_H), font)
+            self._check(ID_CONSOLE, console.is_open())
             # Check For Updates (left) and Close (right) on the bottom row
             self._add("BUTTON", "Check For Updates", WS_TABSTOP, ID_UPDATE,
                       s(16), ch - s(14 + 28), s(UPDATE_W), s(28), font)
@@ -553,6 +567,7 @@ class SettingsWindow:
         self._check(ID_STARTUP, startup.enabled())
         self._check(ID_START_MENU, settings.get("StartMenu"))
         self._check(ID_FAST, settings.get("FastInput"))
+        self._check(ID_CONSOLE, console.is_open())
         sub = _scroll and _scroll.ScrollWindow.current
         if sub is not None and sub.hwnd:
             sub.refresh()
@@ -609,8 +624,17 @@ class SettingsWindow:
                     now = startup.enabled()
                     message_box(self.hwnd, STARTUP_FAIL.format(exc.strerror or exc), MB_OK | MB_ICONWARNING)
                 self._check(ID_STARTUP, now)
+                console.log(f"Start With Windows: {'on' if now else 'off'}.")
             elif cid == ID_START_MENU and code == 0:
-                self._check(ID_START_MENU, shortcut.set_enabled(self.checked(ID_START_MENU)))
+                now = shortcut.set_enabled(self.checked(ID_START_MENU))
+                self._check(ID_START_MENU, now)
+                console.log(f"Add To Start Menu: {'on' if now else 'off'}.")
+            elif cid == ID_CONSOLE and code == 0:
+                on = self.checked(ID_CONSOLE)
+                now = console.set_enabled(on)
+                self._check(ID_CONSOLE, now)
+                if on and not now:
+                    message_box(self.hwnd, console.FAIL_TEXT, MB_OK | MB_ICONWARNING)
             elif cid == ID_ADVANCED and code == 0:
                 on = self.checked(ID_ADVANCED)
                 settings.set("ShowAdvanced", on)
@@ -638,6 +662,9 @@ class SettingsWindow:
         if msg in (WM_CTLCOLORBTN, WM_CTLCOLORSTATIC):
             g.SetBkColor(wp, u.GetSysColor(COLOR_BTNFACE))
             return u.GetSysColorBrush(COLOR_BTNFACE)
+        if msg == WM_ACTIVATE and wp & 0xFFFF and ID_CONSOLE in self.controls:
+            self._check(ID_CONSOLE, console.is_open())   # (the console may have been closed from its own window)
+            return None
         if msg == n.WM_CLOSE:
             u.DestroyWindow(self.hwnd)
             return 0
