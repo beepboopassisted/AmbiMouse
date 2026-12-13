@@ -34,6 +34,7 @@ WM_CONSOLE_CLOSED = n.WM_APP + 9    # (posted by the console's watcher thread) S
 UPDATE_NOTE = os.path.join(".update", "updateFailed.txt")   # (in the data folder: selfupdate.STAGE)
 UPDATE_FAILED_TEXT = "The last update failed: {0}"
 UPDATE_KEPT_TEXT = "Files that couldn't be put back are in:\n{0}"
+UPDATE_LOG_TEXT = "The update's log:\n{0}"   # (user's: to debug a failed update)
 INPUT_FAILED_TEXT = "AmbiMouse can't swap buttons right now (error {0}). Open the menu to retry."
 UNREACHABLE_TEXT = "The settings folder can't be found:\n{0}\n\nThe default folder is used for now."
 EXPIRE_TIMER = 1
@@ -643,8 +644,9 @@ class TrayApp:
         from . import selfupdate
         found = selfupdate.take_failure()
         if found:
-            why, kept = found
-            self._box(UPDATE_FAILED_TEXT.format(why) + ("\n\n" + UPDATE_KEPT_TEXT.format(kept) if kept else ""))
+            why, kept, log = found
+            self._box(UPDATE_FAILED_TEXT.format(why) + ("\n\n" + UPDATE_KEPT_TEXT.format(kept) if kept else "")
+                      + ("\n\n" + UPDATE_LOG_TEXT.format(log) if log else ""))
 
     def scroll_mice(self):
         # for Invert Scrolling: (mice listed as in the tray menu, plus picked ones not connected; the no-mice
