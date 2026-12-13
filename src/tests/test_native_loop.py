@@ -1,5 +1,5 @@
-"""Machine-code Input's message loop (native.message_loop): every branch with ctypes stubs for GetMessageW /
-DispatchMessageW, its unwind data, freeing, the failure paths, and the input thread switching loops."""
+# Machine-code Input's message loop (native.message_loop): every branch with ctypes stubs for GetMessageW /
+# DispatchMessageW, its unwind data, freeing, the failure paths, and the input thread switching loops.
 import ctypes
 import os
 import sys

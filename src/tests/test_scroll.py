@@ -1,5 +1,5 @@
-"""Invert Scrolling: the swapper's wheel (both event orders), the tray's hook / raw input / SendInput for it,
-the ScrollInverted setting, and the Invert Scrolling dialog (test mode, fake mice)."""
+# Invert Scrolling: the swapper's wheel (both event orders), the tray's hook / raw input / SendInput for it,
+# the ScrollInverted setting, and the Invert Scrolling dialog (test mode, fake mice).
 import ctypes
 import json
 import os
@@ -18,8 +18,8 @@ A, B = "HID\\MOUSE_A\\1", "HID\\MOUSE_B\\1"
 
 
 def wheel(s, device, delta, t=0, raw_first=False):
-    """One notch: hook then its raw input (or raw first); what gets sent (None = passed through). The tray hands
-    a wheel's raw input over as a move (its mouse = the one in use); the hook decides at once, never waiting."""
+    # One notch: hook then its raw input (or raw first); what gets sent (None = passed through). The tray hands
+    # a wheel's raw input over as a move (its mouse = the one in use); the hook decides at once, never waiting.
     if raw_first:
         s.moved(device)
     swallow, now = s.hook(WHEEL, delta, t)
@@ -329,7 +329,7 @@ if __name__ == "__main__":
 
 @unittest.skipUnless(sys.maxsize > 2 ** 32 and "AMD64" in sys.version, "x64 machine code")
 class FastWheelTest(TrayWheelTest):
-    """Machine-code Input on: the hook stub hands the wheel to Python only while a reversal can happen."""
+    # Machine-code Input on: the hook stub hands the wheel to Python only while a reversal can happen.
 
     def setUp(self):
         self.calls = []

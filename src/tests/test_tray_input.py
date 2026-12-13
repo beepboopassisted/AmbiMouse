@@ -1,6 +1,6 @@
-"""TrayApp input arming (hook + raw input only while needed), the raw-input fast path, and the
-swapper with two mice at once. The hook / raw input / tray icon APIs are stubbed: nothing is
-installed for real, no icon shows."""
+# TrayApp input arming (hook + raw input only while needed), the raw-input fast path, and the
+# swapper with two mice at once. The hook / raw input / tray icon APIs are stubbed: nothing is
+# installed for real, no icon shows.
 import ctypes
 import os
 import sys
@@ -238,7 +238,7 @@ def held(s):
 
 
 class GoneMiceTest(TrayInputTest):
-    """Pass 2/3: mice that are gone, the menu, folder switches, failure boxes."""
+    # Pass 2/3: mice that are gone, the menu, folder switches, failure boxes.
     test_idle_installs_nothing = test_tick_installs_untick_removes = None
     test_leftover_early_entry_does_not_keep_the_hook = test_swapped_mouse_swaps_even_if_not_listed = None
     test_device_change_with_nothing_held_does_nothing = test_hook_failure_undoes_raw_and_tells = None
@@ -659,7 +659,7 @@ class TwoMiceAtOnceTest(unittest.TestCase):
 
 
 class IconPixelsTest(unittest.TestCase):
-    """The stored icon pixels are exactly what the old pixel-by-pixel drawing made."""
+    # The stored icon pixels are exactly what the old pixel-by-pixel drawing made.
 
     @staticmethod
     def drawn(paused):
@@ -753,7 +753,7 @@ class MiceNamesTest(unittest.TestCase):
 
 @unittest.skipUnless(sys.maxsize > 2 ** 32 and "AMD64" in sys.version, "x64 stubs only")
 class ThunkTest(unittest.TestCase):
-    """native.thunks: moves skip Python; every other message reaches the Python callbacks unchanged."""
+    # native.thunks: moves skip Python; every other message reaches the Python callbacks unchanged.
 
     def setUp(self):
         self.calls = []
@@ -938,8 +938,8 @@ class ThunkTest(unittest.TestCase):
 
 
 class NoDeviceButtonTest(unittest.TestCase):
-    """(user) button raw input with no device (hDevice 0: other software's injected clicks) never matches a
-    pending click and never enters `early`; such a physical click resolves via the expire fallback."""
+    # (user) button raw input with no device (hDevice 0: other software's injected clicks) never matches a
+    # pending click and never enters `early`; such a physical click resolves via the expire fallback.
     make_app = TrayInputTest.make_app
     tearDown = TrayInputTest.tearDown
     fast = False
@@ -1008,7 +1008,7 @@ class NoDeviceButtonTest(unittest.TestCase):
 
 @unittest.skipUnless(X64, "x64 stubs only")
 class NoDeviceButtonFastTest(NoDeviceButtonTest):
-    """The same with FastInput on: hDevice-0 buttons go from the stub to Python, which ignores them."""
+    # The same with FastInput on: hDevice-0 buttons go from the stub to Python, which ignores them.
     fast = True
 
 

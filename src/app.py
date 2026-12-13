@@ -12,15 +12,15 @@ def main(argv=None):
     if sys.version_info < (3, 10):
         _box("AmbiMouse needs Python 3.10 or newer.")
         return 1
-    # per-monitor DPI aware (sharp Settings dialog); -4 = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-    n.user32.SetProcessDpiAwarenessContext(-4)
-    from . import tray
-    if argv[:1] == ["--quit"]:
-        return 0 if tray.quit_running() else 1
-    if argv:
-        _box("Usage: AmbiMouse.pyw [--quit]")
-        return 1
-    try:
+    try:  # (everything inside: an error before the tray exists is shown too, pythonw has no console)
+        # per-monitor DPI aware (sharp Settings dialog); -4 = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        n.user32.SetProcessDpiAwarenessContext(-4)
+        from . import tray
+        if argv[:1] == ["--quit"]:
+            return 0 if tray.quit_running() else 1
+        if argv:
+            _box("Usage: AmbiMouse.pyw [--quit]")
+            return 1
         return tray.main()
     except Exception:
         import traceback

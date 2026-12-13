@@ -1,8 +1,8 @@
-"""Start With Windows, the Settings Folder decisions, the tray menu and in-place ticking.
-
-Never touches the real Run / StartupApproved values or Startup folder (throw-away keys and a temp folder),
-nor the real settings folder (AMBIMOUSE_DATA or patched datafolder functions). The menu test shows a menu for about a second.
-"""
+# Start With Windows, the Settings Folder decisions, the tray menu and in-place ticking.
+#
+# Never touches the real Run / StartupApproved values or Startup folder (throw-away keys and a temp folder),
+# nor the real settings folder (AMBIMOUSE_DATA or patched datafolder functions). The menu test shows a menu for about a
+# second.
 import ctypes
 import ctypes.wintypes
 import os
@@ -21,10 +21,10 @@ IDYES, IDNO, IDCANCEL = 6, 7, 2
 
 
 class StartupTest(unittest.TestCase):
-    """Start With Windows = AmbiMouse.lnk in the Startup folder. The folder is a temp folder (startup.path patched),
-    the registry keys are throw-away keys under HKCU\\Software\\AmbiMouse (unit test) (deleted after), the shell is not
-    told (SHChangeNotify patched): the real Startup folder, Run key and StartupApproved keys are never touched.
-    The .pyw association is patched to an opener (a test sets None for a PC without one)."""
+    # Start With Windows = AmbiMouse.lnk in the Startup folder. The folder is a temp folder (startup.path patched),
+    # the registry keys are throw-away keys under HKCU\Software\AmbiMouse (unit test) (deleted after), the shell is not
+    # told (SHChangeNotify patched): the real Startup folder, Run key and StartupApproved keys are never touched.
+    # The .pyw association is patched to an opener (a test sets None for a PC without one).
     OPENER = r"C:\Windows\pyw.exe"
     BASE = r"Software\AmbiMouse (unit test)"
     REAL = ((r"Software\Microsoft\Windows\CurrentVersion\Run", "AmbiMouse"),
@@ -282,7 +282,7 @@ class StartupTest(unittest.TestCase):
 
 
 class FolderChoiceTest(unittest.TestCase):
-    """choose_data / move_folder: which settings a move keeps, and what is refused."""
+    # choose_data / move_folder: which settings a move keeps, and what is refused.
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -414,9 +414,9 @@ class TrayMenuTest(unittest.TestCase):
 
 
 class MenuKeepTest(unittest.TestCase):
-    """Real menu: posted button-ups on two mouse items tick them in place, Down+Enter unticks the
-    first; the same menu window stays open throughout. (A posted button-DOWN would close the menu:
-    the menu hit-tests the real cursor.)"""
+    # Real menu: posted button-ups on two mouse items tick them in place, Down+Enter unticks the
+    # first; the same menu window stays open throughout. (A posted button-DOWN would close the menu:
+    # the menu hit-tests the real cursor.)
 
     def test_ticks_in_place(self):
         u = n.user32
@@ -475,8 +475,56 @@ class MenuKeepTest(unittest.TestCase):
         self.assertEqual(len(set(windows)), 1)                 # never closed and reopened
 
 
+class StartBoxTest(unittest.TestCase):
+    # (pythonw has no console) an error before the tray exists is shown in a box: the launcher checks the Python
+    # version, then imports the app inside a try; app.main has everything inside its try (the DPI call, tray's import)
+    LAUNCHER = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                            "AmbiMouse.pyw")
+
+    def run_launcher(self, modules, version=None):
+        said = []
+        fake = mock.Mock()
+        fake.user32.MessageBoxW.side_effect = lambda h, text, title, flags: said.append((text, title, flags))
+        code = compile(open(self.LAUNCHER, encoding="utf-8").read(), self.LAUNCHER, "exec")
+        path = list(sys.path)
+        try:
+            with mock.patch("ctypes.windll", fake), mock.patch.dict(sys.modules, modules), \
+                    mock.patch.object(sys, "version_info", version or sys.version_info), \
+                    self.assertRaises(SystemExit) as end:
+                exec(code, {"__file__": self.LAUNCHER, "__name__": "__main__"})
+        finally:
+            sys.path[:] = path
+        return end.exception.code, said
+
+    def test_an_import_error_is_shown(self):
+        code, said = self.run_launcher({"src.app": None})
+        self.assertEqual(code, 1)
+        self.assertEqual(len(said), 1)
+        self.assertTrue(said[0][0].startswith("AmbiMouse stopped:\n\n"), said[0][0])
+        self.assertIn("ModuleNotFoundError", said[0][0])
+        self.assertEqual(said[0][1:], ("AmbiMouse", 0x10))
+
+    def test_an_old_python_is_told_before_any_import(self):
+        code, said = self.run_launcher({"src.app": None}, version=(3, 9, 7))
+        self.assertEqual((code, [s[0] for s in said]), (1, ["AmbiMouse needs Python 3.10 or newer."]))
+
+    def test_a_good_start_shows_nothing(self):
+        from types import SimpleNamespace
+        code, said = self.run_launcher({"src.app": SimpleNamespace(main=lambda: 0)})
+        self.assertEqual((code, said), (0, []))
+
+    def test_main_shows_an_error_before_the_tray_exists(self):
+        from src import app as A
+        said = []
+        with mock.patch.object(A, "_box", side_effect=said.append), \
+                mock.patch.object(A.n.user32, "SetProcessDpiAwarenessContext", side_effect=OSError("no DPI call")):
+            self.assertEqual(A.main([]), 1)
+        self.assertEqual(len(said), 1)
+        self.assertTrue(said[0].startswith("AmbiMouse stopped:\n\n") and "no DPI call" in said[0], said[0])
+
+
 class LazyImportTest(unittest.TestCase):
-    """Starting the app loads none of the modules only needed later (optimize rule)."""
+    # Starting the app loads none of the modules only needed later (optimize rule).
 
     def test_start_loads_nothing_extra(self):
         import subprocess
@@ -516,8 +564,8 @@ class LazyImportTest(unittest.TestCase):
 
 
 class ShortcutTest(unittest.TestCase):
-    """Add To Start Menu. The shortcut goes to a temp folder (shortcut.path patched), the shell is not told
-    (SHChangeNotify patched): the real Start menu is never touched."""
+    # Add To Start Menu. The shortcut goes to a temp folder (shortcut.path patched), the shell is not told
+    # (SHChangeNotify patched): the real Start menu is never touched.
 
     def setUp(self):
         from src import shortcut

@@ -1,5 +1,5 @@
-"""The input thread (the app's mode): hook, raw input, timers and resends on a thread of their own, so a busy
-tray thread (menu, Settings, a box, a stuck call) never holds up clicks. Hook / raw input / tray icon stubbed."""
+# The input thread (the app's mode): hook, raw input, timers and resends on a thread of their own, so a busy
+# tray thread (menu, Settings, a box, a stuck call) never holds up clicks. Hook / raw input / tray icon stubbed.
 import ctypes
 import os
 import sys

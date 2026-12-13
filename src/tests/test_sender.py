@@ -1,5 +1,5 @@
-"""The Sender: SendInput on its own thread (the hook's thread never waits in SendInput), events in order,
-drained at exit; the hook hands its events straight to it; main runs the app with one."""
+# The Sender: SendInput on its own thread (the hook's thread never waits in SendInput), events in order,
+# drained at exit; the hook hands its events straight to it; main runs the app with one.
 import ast
 import ctypes
 import inspect

@@ -1,5 +1,5 @@
-"""The mouse hook's thread is never power-throttled (Windows 11's Efficiency mode stalled every mouse event,
-moves included, after a long idle) and runs at high priority."""
+# The mouse hook's thread is never power-throttled (Windows 11's Efficiency mode stalled every mouse event,
+# moves included, after a long idle) and runs at high priority.
 import ast
 import inspect
 import os
@@ -35,7 +35,7 @@ class KeepResponsive(unittest.TestCase):
             self.assertEqual(n.keep_responsive(), (False, False))
 
     def test_really_takes_effect(self):
-        """In a child process: Windows reports throttling off and the thread's priority highest afterwards."""
+        # In a child process: Windows reports throttling off and the thread's priority highest afterwards.
         code = textwrap.dedent("""
             import ctypes, sys
             from ctypes import wintypes as w

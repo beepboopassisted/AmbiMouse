@@ -1,5 +1,5 @@
-"""Check For Updates: versions compared, GitHub's answer read (Windows' own HTTPS), what the dialog says and
-offers, the Settings button, nothing loaded before the click. No test touches the network."""
+# Check For Updates: versions compared, GitHub's answer read (Windows' own HTTPS), what the dialog says and
+# offers, the Settings button, nothing loaded before the click. No test touches the network.
 import json
 import os
 import shutil
@@ -90,8 +90,8 @@ class Answer(unittest.TestCase):
             update.download(ZIP, limit=10)
 
     def test_https_is_windows_own_never_python_s_ssl(self):
-        """WinHTTP checks certificates like the browser (Windows fetches a missing root itself); Python's ssl
-        failed now and then on this very request."""
+        # WinHTTP checks certificates like the browser (Windows fetches a missing root itself); Python's ssl
+        # failed now and then on this very request.
         import inspect
         src = inspect.getsource(update)
         self.assertNotIn("urllib", src)
@@ -340,7 +340,7 @@ class SettingsButton(unittest.TestCase):
 
 class TestCommand(unittest.TestCase):
     def test_a_posted_menu_command_only_in_test_mode(self):
-        """Any other program can't open Settings or quit the app; tests (test mode) drive the menu with it."""
+        # Any other program can't open Settings or quit the app; tests (test mode) drive the menu with it.
         from src import tray
         for test_mode, want in ((False, []), (True, [mock.call(tray.ID_SETTINGS, [])])):
             app = SimpleNamespace(_command=mock.Mock(), _fail=mock.Mock(), taskbar_created=0xC123,

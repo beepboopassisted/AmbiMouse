@@ -14,7 +14,7 @@ A, B = "HID\\MOUSE_A\\1", "HID\\MOUSE_B\\1"
 
 
 def click(s, device, button, t=0):
-    """Hook then raw input for a down+up; returns what gets sent (None = passed through)."""
+    # Hook then raw input for a down+up; returns what gets sent (None = passed through).
     out = []
     for down in (True, False):
         swallow, now = s.hook(button, down, t)
@@ -26,7 +26,7 @@ def click(s, device, button, t=0):
 
 
 def click_raw_first(s, device, button, t=0):
-    """Raw input then hook (what physical mice do)."""
+    # Raw input then hook (what physical mice do).
     out = []
     for down in (True, False):
         out += s.raw(device, button, down, t)
@@ -118,7 +118,7 @@ class SwapperTest(unittest.TestCase):
 
 
 class PassThroughTest(unittest.TestCase):
-    """Raw input first: an unswapped mouse's click passes untouched (no copy sent) when nothing is ahead of it."""
+    # Raw input first: an unswapped mouse's click passes untouched (no copy sent) when nothing is ahead of it.
 
     def setUp(self):
         self.s = Swapper()
@@ -207,7 +207,7 @@ class SettingsTest(unittest.TestCase):
 
 
 class JsonLoadsTest(unittest.TestCase):
-    """datafolder._loads (json's C scanner without importing json) = json.loads: same results, same errors."""
+    # datafolder._loads (json's C scanner without importing json) = json.loads: same results, same errors.
     VALID = ['{"Inverted": ["HID\\\\MOUSE_A\\\\1"], "Paused": true}', ' \t\r\n{}\n ', '[1, -2.5e3, null, false]',
              '"\\u00e9\\/\\n\\"x"', '{"a": 1, "a": 2}', '[NaN, Infinity, -Infinity]', '{"k": {"n": [[], {}]}}', '0']
     INVALID = ['', ' ', '{', '{"a": }', '{"a": 1} x', '["\\q"]', '[1,]', "{'a': 1}", '"tab\there"', '{} {}', 'tru']
@@ -265,7 +265,7 @@ class JsonLoadsTest(unittest.TestCase):
 
 
 class DataFolderTest(unittest.TestCase):
-    """move_to and its checks on temp folders; the registry is never touched (_store patched)."""
+    # move_to and its checks on temp folders; the registry is never touched (_store patched).
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -1,4 +1,4 @@
-"""The ? after Machine-code Input: placed right after the checkbox's text, in the Advanced box, and its box."""
+# The ? after Machine-code Input: placed right after the checkbox's text, in the Advanced box, and its box.
 import ctypes
 import os
 import sys
