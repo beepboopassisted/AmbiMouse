@@ -751,10 +751,13 @@ class ShortcutTest(unittest.TestCase):
         with mock.patch.object(startup, "enabled", lambda: False):
             win = sw.SettingsWindow.show()
         try:
-            line, menu, adv = (rect(win.controls[c]) for c in (sw.ID_RULE_ADVANCED, sw.ID_START_MENU, sw.ID_ADVANCED))
+            # (menu: the last option row above the line, Invert Mouse Clicks since it came: Add To Start Menu before)
+            line, menu, adv, keys = (rect(win.controls[c]) for c in (sw.ID_RULE_ADVANCED, sw.ID_CLICKS,
+                                                                     sw.ID_ADVANCED, sw.ID_KEYS))
             self.assertEqual(sw.u.GetWindowLongW(win.controls[sw.ID_RULE_ADVANCED], -16) & 0x1F, sw.SS_ETCHEDHORZ)
             self.assertEqual((line.left, line.bottom - line.top), (menu.left, 2))
-            self.assertLessEqual(menu.right - line.right, 2, "as wide as the rows (an etched line draws 2 px short)")
+            self.assertLessEqual(keys.right - line.right, 2, "as wide as the rows (an etched line draws 2 px short)")
+            self.assertLessEqual(line.right, keys.right)
             self.assertLessEqual(menu.bottom, line.top)
             self.assertLessEqual(line.bottom, adv.top)
             self.assertLessEqual(abs((line.top - menu.bottom) - (adv.top - line.bottom)), 1, "in the middle")

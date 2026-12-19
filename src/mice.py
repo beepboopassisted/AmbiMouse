@@ -1,5 +1,4 @@
 import ctypes
-import re  # (only for is_generic)
 from ctypes import wintypes as w
 
 from . import native as n
@@ -12,8 +11,10 @@ n._sig(cfgmgr32.CM_Get_DevNode_PropertyW, w.ULONG, w.DWORD, ctypes.POINTER(n.DEV
 
 GENERIC = {"hid-compliant mouse", "usb input device", "hid-compliant device", "usb composite device",
            "bluetooth low energy gatt compliant hid device", "bluetooth le device", "bluetooth device"}
-# Bluetooth placeholders: "Bluetooth LE Service {guid}", "Bluetooth LE Device aabbccddeeff".
-_GENERIC_RE = re.compile(r"bluetooth (le )?(service|device) (\{[0-9a-f-]+\}|[0-9a-f]{12})", re.I)
+# Bluetooth placeholders: "Bluetooth LE Service {guid}", "Bluetooth LE Device aabbccddeeff" (re loaded on first use:
+# the Swipe keyboard part imports this module without needing names)
+_GENERIC = r"bluetooth (le )?(service|device) (\{[0-9a-f-]+\}|[0-9a-f]{12})"
+_generic_re = None
 _FMT_DEVICE = "a45c254e-df1c-4efd-8020-67d146a850e0"
 _KEY_BUS_DESC = ("540b947e-8b40-45bc-a8a2-6a0b894cbda2", 4)
 _KEY_FRIENDLY = (_FMT_DEVICE, 14)
@@ -24,7 +25,13 @@ instance_id, device_path, mouse_handles = n.instance_id, n.device_path, n.mouse_
 
 
 def is_generic(name):
-    return name.lower() in GENERIC or bool(_GENERIC_RE.fullmatch(name))
+    global _generic_re
+    if name.lower() in GENERIC:
+        return True
+    if _generic_re is None:
+        import re
+        _generic_re = re.compile(_GENERIC, re.I)
+    return bool(_generic_re.fullmatch(name))
 
 
 def _prop(devinst, key):
@@ -69,6 +76,31 @@ def label_all(pairs):
         seen[name] = seen.get(name, 0) + 1
         out.append((dev, name if seen[name] == 1 else f"{name} {seen[name]}"))
     return out
+
+
+def _parent(inst):   # the devnode a HID collection hangs under (its device); None = unknown
+    node, parent = w.DWORD(0), w.DWORD(0)
+    if cfgmgr32.CM_Locate_DevNodeW(ctypes.byref(node), inst, 0) or \
+            cfgmgr32.CM_Get_Parent(ctypes.byref(parent), node.value, 0):
+        return None
+    return parent.value
+
+
+def mice_of(inst):
+    # the mice of the device a keyboard collection belongs to (a touchpad mouse's own keyboard part, which sends
+    # its swipes' shortcuts): mouse collections under the same parent devnode. Only HID collections (a laptop's
+    # keyboard and touchpad may share an ACPI parent). frozenset() = none; None = the mouse list or a mouse's path
+    # couldn't be read (never cached as none: read again at the next Win press)
+    if not inst.startswith("HID\\"):
+        return frozenset()
+    p = _parent(inst)
+    if p is None:
+        return frozenset()
+    hs = mouse_handles()
+    paths = None if hs is None else list(map(device_path, hs))
+    if paths is None or not all(paths):
+        return None
+    return frozenset(i for i in map(instance_id, paths) if i.startswith("HID\\") and _parent(i) == p)
 
 
 def list_mice():

@@ -331,10 +331,12 @@ if __name__ == "__main__":
 class FastWheelTest(TrayWheelTest):
     # Machine-code Input on: the hook stub hands the wheel to Python only while a reversal can happen.
 
+    WHEEL_BIT = n.stub_bit(n.WM_MOUSEWHEEL)
+
     def setUp(self):
         self.calls = []
-        real = n.stub_wheel
-        self.stub = mock.patch.object(n, "stub_wheel", lambda mem, on: self.calls.append(on) or real(mem, on))
+        real = n.stub_mask
+        self.stub = mock.patch.object(n, "stub_mask", lambda mem, m: self.calls.append(m) or real(mem, m))
         self.stub.start()
         super().setUp()
         settings.set("FastInput", True)
@@ -346,22 +348,25 @@ class FastWheelTest(TrayWheelTest):
 
     def test_stub_wheel_follows_the_picks(self):
         app = self.app
+        wheel = lambda: bool(app._stub_mask & self.WHEEL_BIT)  # noqa: E731
         self.assertTrue(app._fast)
-        self.assertTrue(app._stub_wheel)                         # (B swapped and picked)
+        self.assertEqual(self.calls, [])                         # (built with the mask it needs)
+        self.assertTrue(wheel())                                 # (B swapped and picked)
         app.set_scroll(B, False)
-        self.assertFalse(app._stub_wheel)
+        self.assertFalse(wheel())
         app.set_scroll(A, True)
-        self.assertTrue(app._stub_wheel)
+        self.assertTrue(wheel())
         app._command(tray.ID_PAUSE, [])
-        self.assertFalse(app._stub_wheel)                        # paused: nothing reversed
+        self.assertEqual(app._stub_mask, 0)                      # paused: nothing to Python
         app._command(tray.ID_PAUSE, [])
-        self.assertTrue(app._stub_wheel)
-        self.assertEqual(self.calls, [False, True, False, True])  # (only when it changes)
+        self.assertTrue(wheel())
+        self.assertEqual([bool(m & self.WHEEL_BIT) for m in self.calls], [False, True, False, True])   # (only changes)
+        self.assertEqual(app._stub_mask, app._mask)
 
     def test_stub_wheel_failing_to_turn_on_falls_back_to_python(self):
         app = self.app
         app.set_scroll(B, False)
-        with mock.patch.object(n, "stub_wheel", lambda mem, on: False):
+        with mock.patch.object(n, "stub_mask", lambda mem, m: False):
             app.set_scroll(B, True)
         self.assertIs(app._hookproc, app._py[0])                  # the Python callbacks took over
         self.assertFalse(settings.get("FastInput"))

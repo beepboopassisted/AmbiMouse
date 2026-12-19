@@ -21,13 +21,18 @@ WM_INPUT = 0x00FF
 WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0201, 0x0202
 WM_RBUTTONDOWN, WM_RBUTTONUP = 0x0204, 0x0205
 WM_MOUSEWHEEL = 0x020A
+WM_XBUTTONDOWN, WM_XBUTTONUP = 0x020B, 0x020C
+WM_MOUSEHWHEEL = 0x020E
 WM_APP = 0x8000
 
 WH_MOUSE_LL = 14
+WH_KEYBOARD_LL = 13
 LLMHF_INJECTED = 0x1
 LLMHF_LOWER_IL_INJECTED = 0x2
+LLKHF_EXTENDED, LLKHF_LOWER_IL_INJECTED, LLKHF_INJECTED, LLKHF_UP = 0x1, 0x2, 0x10, 0x80
 
-RIM_TYPEMOUSE = 0
+RIM_TYPEMOUSE, RIM_TYPEKEYBOARD = 0, 1
+RI_KEY_BREAK = 0x1
 RIDEV_REMOVE = 0x1
 RIDEV_INPUTSINK = 0x100
 RIDEV_DEVNOTIFY = 0x2000
@@ -35,12 +40,16 @@ RID_INPUT = 0x10000003
 RIDI_DEVICENAME = 0x20000007
 RI_MOUSE_LEFT_DOWN, RI_MOUSE_LEFT_UP = 0x1, 0x2
 RI_MOUSE_RIGHT_DOWN, RI_MOUSE_RIGHT_UP = 0x4, 0x8
-RI_MOUSE_WHEEL = 0x400
+RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP = 0x40, 0x80     # Back (XBUTTON1)
+RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP = 0x100, 0x200   # Forward (XBUTTON2)
+RI_MOUSE_WHEEL, RI_MOUSE_HWHEEL = 0x400, 0x800   # (raw input of a wheel / tilt: a move to us)
 
-INPUT_MOUSE = 0
+INPUT_MOUSE, INPUT_KEYBOARD = 0, 1
 MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x2, 0x4
 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP = 0x8, 0x10
-MOUSEEVENTF_WHEEL = 0x800
+MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP = 0x80, 0x100
+MOUSEEVENTF_WHEEL, MOUSEEVENTF_HWHEEL = 0x800, 0x1000
+KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 0x1, 0x2
 
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
@@ -56,8 +65,18 @@ class MOUSEINPUT(ctypes.Structure):
                 ("time", w.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
 
 
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", w.WORD), ("wScan", w.WORD), ("dwFlags", w.DWORD), ("time", w.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+
+
 class INPUT(ctypes.Structure):
-    _fields_ = [("type", w.DWORD), ("mi", MOUSEINPUT)]
+    _anonymous_ = ("u",)
+    _fields_ = [("type", w.DWORD), ("u", _INPUTUNION)]
 
 
 class RAWINPUTHEADER(ctypes.Structure):
@@ -71,8 +90,18 @@ class RAWMOUSE(ctypes.Structure):
                 ("lLastY", w.LONG), ("ulExtraInformation", w.ULONG)]
 
 
-class RAWINPUT(ctypes.Structure):
-    _fields_ = [("header", RAWINPUTHEADER), ("mouse", RAWMOUSE)]
+class RAWKEYBOARD(ctypes.Structure):
+    _fields_ = [("MakeCode", w.USHORT), ("Flags", w.USHORT), ("Reserved", w.USHORT), ("VKey", w.USHORT),
+                ("Message", w.UINT), ("ExtraInformation", w.ULONG)]
+
+
+class _RAWDATA(ctypes.Union):
+    _fields_ = [("mouse", RAWMOUSE), ("keyboard", RAWKEYBOARD)]
+
+
+class RAWINPUT(ctypes.Structure):   # (48 bytes on x64: the FastInput stub reads into it)
+    _anonymous_ = ("data",)
+    _fields_ = [("header", RAWINPUTHEADER), ("data", _RAWDATA)]
 
 
 class RAWINPUTDEVICE(ctypes.Structure):
@@ -248,7 +277,9 @@ def _q(f):
 
 
 GWLP_WNDPROC = -4
-FUNC_TABLE = 276   # RUNTIME_FUNCTION of the WndProc stub's frame, in the stub region
+WNDPROC_AT = 80    # the WndProc stub, in the stub region
+FUNC_TABLE = 324   # RUNTIME_FUNCTION of the WndProc stub's frame
+KHOOK_AT = 336     # the keyboard hook stub (Swipe Up / Down)
 
 
 def _x64():
@@ -314,42 +345,64 @@ def free_loop(mem):   # only once the loop has returned
     kernel32.VirtualFree(mem, 0, 0x8000)
 
 
-def thunks(hook, proc, raw, size, last, nxt=None, get=None, dwp=None):
-    # FastInput, x64 stubs so mouse moves never enter Python: HOOKPROC at 0 (55 bytes: messages other than the
-    # left/right buttons and the wheel go straight to CallNextHookEx(NULL, ...); the wheel too while stub_wheel
-    # is off), WNDPROC at 64 (204 bytes: a WM_INPUT move (no left/right button flag: the wheel is a move to us)
-    # whose hDevice is 0 or == *last goes straight to DefWindowProcW, read into raw/size); everything else
-    # jumps to hook / proc. Then the
-    # unwind data of the WndProc frame (sub rsp,0x48 at 84 .. its final jmp at 266), registered with
-    # RtlAddFunctionTable. Returns (HOOKPROC, WNDPROC, region for free_thunks); None = not x64 / failed
+def stub_bit(msg):   # the hook stub's mask bit of a mouse message (WM_LBUTTONDOWN .. WM_LBUTTONDOWN + 31)
+    return 1 << (msg - WM_LBUTTONDOWN)
+
+
+STUB_ALL = 0x2E1B   # left/right buttons, the wheel, Back / Forward, the tilt: every message the Python hook can take
+
+
+_NO_KEYS_WAITING = ctypes.c_int(0)
+
+
+def thunks(hook, proc, raw, size, last, nxt=None, get=None, dwp=None, mask=STUB_ALL, khook=None, kpend=None):
+    # FastInput, x64 stubs so mouse moves, our own resent input and most keys never enter Python:
+    # HOOKPROC at 0 (68 bytes): a message whose bit (stub_bit) is set in `mask`, with nCode 0 and not injected
+    # (MSLLHOOKSTRUCT.flags & 3), jumps to hook; any other goes straight to CallNextHookEx(NULL, ...) (stub_mask
+    # changes the mask). WNDPROC at WNDPROC_AT (233 bytes): WM_INPUT read into raw/size; a mouse move (no
+    # left/right/Back/Forward button flag: the wheel is a move to us) whose hDevice is 0 or == *last, and a
+    # keyboard's input other than a Win down (RAWKEYBOARD.Flags & RI_KEY_BREAK, or VKey not 0x5B / 0x5C) go
+    # straight to DefWindowProcW; everything else jumps to proc. Then the unwind data of the WndProc frame (sub
+    # rsp,0x48 at 100 .. its final jmp at 311), registered with RtlAddFunctionTable. Keyboard HOOKPROC at KHOOK_AT
+    # (84 bytes): nCode 0, not injected (KBDLLHOOKSTRUCT.flags & 0x12) and vkCode Win / Tab / D, or *kpend != 0
+    # (keys waiting for their Win's keyboard: every key, in order), jumps to khook; any other (every key without a
+    # khook) straight to CallNextHookEx. Returns (HOOKPROC, WNDPROC, region for free_thunks, keyboard HOOKPROC);
+    # None = not x64 / failed
     if not _x64():
         return None
     _exec_apis()
     _sig(user32.SetWindowLongPtrW, LRESULT, w.HWND, ctypes.c_int, WNDPROC)
     _sig(user32.GetWindowLongPtrW, ctypes.c_void_p, w.HWND, ctypes.c_int)
+    nxt = nxt or user32.CallNextHookEx
     code = bytes.fromhex(
-        "8d82fffdffff 83f809 740a 83f804 7711 83f802 740c 48b8{0} ffe0 4d89c1 4989d0 89ca 31c9 48b8{1} ffe0 "
-        "cccccccccccccccccc "
+        "8d82fffdffff 83f81f 7717 41ba{8} 410fa3c2 730b 85c9 7507 41f6400c03 7416 4d89c1 4989d0 89ca 31c9 48b8{1} "
+        "ffe0 48b8{0} ffe0 cccccccccccccccccccccccc "
         "81faff000000 740c 48b8{2} ffe0 4883ec48 48894c2428 4889542430 4c89442438 4c894c2440 4c89c9 ba03000010 "
-        "49b8{3} 49b9{4} 41c70130000000 48c744242018000000 48b8{5} ffd0 49ba{3} 85c0 7436 83f8ff 7431 41833a00 "
-        "752b 41f6421c0f 7524 498b4208 4885c0 740f 49bb{6} 493b03 750c 48b8{7} eb0a 48b8{2} 488b4c2428 488b542430 4c8b442438 "
-        "4c8b4c2440 4883c448 ffe0 0104010004820000 54000000 0a010000 0c010000".format(*map(_q, (
-            hook, nxt or user32.CallNextHookEx, proc, ctypes.pointer(raw), ctypes.pointer(size),
-            get or user32.GetRawInputData, ctypes.pointer(last), dwp or user32.DefWindowProcW))))
+        "49b8{3} 49b9{4} 41c70130000000 48c744242018000000 48b8{5} ffd0 49ba{3} 85c0 7453 83f8ff 744e 418b02 85c0 "
+        "741a ffc8 7543 41f6421a01 7530 410fb7421e 83e85b 83f801 762f eb21 6641f7421ccf03 7524 498b4208 4885c0 "
+        "740f 49bb{6} 493b03 750c 48b8{7} eb0a 48b8{2} 488b4c2428 488b542430 4c8b442438 4c8b4c2440 4883c448 ffe0 "
+        "cccccc 0104010004820000 64000000 37010000 3c010000 "
+        "85c9 752e 41f6400812 7527 418b00 83f85b 7435 83f85c 7430 83f809 742b 83f844 7426 49ba{9} 41833a00 7516 "
+        "4d89c1 4989d0 89ca 31c9 48b8{1} ffe0 {10}".format(
+            *map(_q, (hook, nxt, proc, ctypes.pointer(raw), ctypes.pointer(size), get or user32.GetRawInputData,
+                      ctypes.pointer(last), dwp or user32.DefWindowProcW)),
+            (mask & 0xFFFFFFFF).to_bytes(4, "little").hex(),
+            _q(ctypes.pointer(kpend if kpend is not None else _NO_KEYS_WAITING)),
+            "48b8" + _q(khook) + "ffe0" if khook else "ebe8" + "cc" * 10))   # (no khook: jmp back to its pass-on)
     mem = _executable(code, FUNC_TABLE)
-    return (HOOKPROC(mem), WNDPROC(mem + 64), mem) if mem else None
+    return (HOOKPROC(mem), WNDPROC(mem + WNDPROC_AT), mem, HOOKPROC(mem + KHOOK_AT)) if mem else None
 
 
-STUB_WHEEL_AT = 8   # the hook stub's `cmp eax, 9` immediate (WM_MOUSEWHEEL - 0x201); 0x7F never matches
+STUB_MASK_AT = 13   # the hook stub's `mov r10d, mask` immediate (4 bytes)
 
 
-def stub_wheel(mem, on):
-    # the hook stub sends the wheel to Python (on) or straight on (off): its one byte rewritten, the page made
+def stub_mask(mem, mask):
+    # the messages the hook stub sends to Python (the others go straight on): its mask rewritten, the page made
     # writable only for that moment (never writable and executable at once). False = couldn't change it
     old = w.DWORD()
     if not kernel32.VirtualProtect(mem, 64, 0x04, ctypes.byref(old)):   # (PAGE_READWRITE)
         return False
-    ctypes.c_ubyte.from_address(mem + STUB_WHEEL_AT).value = 0x09 if on else 0x7F
+    ctypes.c_uint32.from_address(mem + STUB_MASK_AT).value = mask
     ok = kernel32.VirtualProtect(mem, 64, 0x20, ctypes.byref(old))      # (PAGE_EXECUTE_READ)
     kernel32.FlushInstructionCache(-1, mem, 64)
     return bool(ok)

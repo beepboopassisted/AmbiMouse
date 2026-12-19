@@ -2,8 +2,11 @@ import os
 
 from . import datafolder
 
+# (InvertClicks: Invert Mouse Clicks, on by default)
 DEFAULTS = {"Inverted": [], "ScrollInverted": [], "Paused": False, "ShowAdvanced": False, "FastInput": False, "StartMenu": False,
-            "ShowConsole": False}
+            "ShowConsole": False, "Keys": {}, "InvertClicks": True}
+SIDES = ("Back", "Forward", "Scroll Left", "Scroll Right", "Swipe Up", "Swipe Down")   # (swapper's names)
+MAX_KEYS = 8   # keys pressed together for one of them
 _data = None
 
 
@@ -17,10 +20,24 @@ def _clean(raw):
         ids = raw.get(name)
         if isinstance(ids, list):
             data[name] = sorted({str(x).upper() for x in ids})
-    for name in ("Paused", "ShowAdvanced", "FastInput", "StartMenu", "ShowConsole"):
+    for name in ("Paused", "ShowAdvanced", "FastInput", "StartMenu", "ShowConsole", "InvertClicks"):
         if isinstance(raw.get(name), bool):
             data[name] = raw[name]
+    if isinstance(raw.get("Keys"), dict):
+        data["Keys"] = clean_keys(raw["Keys"])
     return data
+
+
+def clean_keys(raw):
+    # {"Back" / "Forward" / "Scroll Left" / "Scroll Right" / "Swipe Up" / "Swipe Down": [key codes]} (pressed
+    # instead on the swapped mice; [] = Do Nothing): a key code = virtual key | scan code << 8 | extended << 16
+    out = {}
+    for side in SIDES:
+        ks = raw.get(side)
+        if isinstance(ks, (list, tuple)) and len(ks) <= MAX_KEYS and all(
+                type(c) is int and 0 < c & 0xFF < 0xFF and 0 <= c < 1 << 17 for c in ks):
+            out[side] = list(ks)
+    return out
 
 
 def _load():
@@ -43,7 +60,8 @@ def get(name):
 
 
 def set(name, value):  # noqa: A001 - settings.set like DisplayDesktop's
-    _load()[name] = sorted(set_of(value)) if name in ("Inverted", "ScrollInverted") else value
+    _load()[name] = sorted(set_of(value)) if name in ("Inverted", "ScrollInverted") else \
+        clean_keys(value) if name == "Keys" else value
     write()
 
 

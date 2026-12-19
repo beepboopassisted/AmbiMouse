@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from src import native as n  # noqa: E402
 from src import settings, startup, tray  # noqa: E402
-from src.swapper import LEFT, RIGHT, Swapper  # noqa: E402
+from src.swapper import BACK, LEFT, RIGHT, Swapper  # noqa: E402
 
 A, B = "HID\\MOUSE_A\\1", "HID\\MOUSE_B\\1"
 X64 = sys.maxsize > 2 ** 32 and "AMD64" in sys.version
@@ -58,7 +58,7 @@ class Fakes:
 
 
 class TrayInputTest(unittest.TestCase):
-    def make_app(self, inverted=(), attached=(A, B), hook_ok=True, fast=False, start_menu=False):
+    def make_app(self, inverted=(), attached=(A, B), hook_ok=True, fast=False, start_menu=False, clicks=True):
         self.tmp = tempfile.TemporaryDirectory()
         self.f = Fakes(hook_ok)
         self.patches = [
@@ -81,6 +81,9 @@ class TrayInputTest(unittest.TestCase):
             settings.forget()
         if start_menu:
             settings.set("StartMenu", True)
+            settings.forget()
+        if not clicks:
+            settings.set("InvertClicks", False)
             settings.forget()
         self.app = tray.TrayApp()
         return self.app
@@ -765,6 +768,8 @@ class ThunkTest(unittest.TestCase):
             log(("get", hraw, cmd, buf == ctypes.addressof(self.raw), size.contents.value, hsize))
             g = self.got
             self.raw.header.dwType, self.raw.header.hDevice, self.raw.mouse.usButtonFlags = g["type"], g["h"], g["flags"]
+            if g["type"] == n.RIM_TYPEKEYBOARD:
+                self.raw.keyboard.VKey, self.raw.keyboard.Flags = g.get("vkey", 0), g.get("kflags", 0)
             return g["ret"]
 
         self.procs = [n.HOOKPROC(lambda c, wp, lp: log(("py", c, wp, lp)) or 7),
@@ -773,10 +778,15 @@ class ThunkTest(unittest.TestCase):
                           lambda h, c, wp, lp: log(("next", h, c, wp, lp)) or 9),
                       ctypes.WINFUNCTYPE(ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p,
                                          ctypes.POINTER(ctypes.c_uint), ctypes.c_uint)(get),
-                      n.WNDPROC(lambda h, m, wp, lp: log(("dwp", h, m, wp, lp)) or 11)]
-        hook, proc, nxt, get_, dwp = self.procs
-        self.hook, self.proc, self.mem = n.thunks(hook, proc, self.raw, self.size, self.last, nxt, get_, dwp)
+                      n.WNDPROC(lambda h, m, wp, lp: log(("dwp", h, m, wp, lp)) or 11),
+                      n.HOOKPROC(lambda c, wp, lp: log(("kpy", c, wp, lp)) or 5)]
+        hook, proc, nxt, get_, dwp, kpy = self.procs
+        self.kpend = ctypes.c_int(0)
+        self.hook, self.proc, self.mem, self.khook = n.thunks(hook, proc, self.raw, self.size, self.last, nxt, get_, dwp,
+                                                              khook=kpy, kpend=self.kpend)
         self.addCleanup(n.free_thunks, self.mem)
+        self.ll = (ctypes.c_uint32 * 6)()   # MSLLHOOKSTRUCT (flags at 12) / KBDLLHOOKSTRUCT (vkCode 0, flags 8)
+        self.lp = ctypes.addressof(self.ll)
 
     def get_call(self, lp=0x4444):
         return ("get", lp, n.RID_INPUT, True, ctypes.sizeof(n.RAWINPUT), ctypes.sizeof(n.RAWINPUTHEADER))
@@ -785,37 +795,97 @@ class ThunkTest(unittest.TestCase):
         calls, self.calls[:] = list(self.calls), []
         return calls
 
-    def test_hook_moves_go_straight_on(self):
-        lp = 0x123456789ABC
-        for wp in (0x200, 0x203, 0x206, 0x207, 0x209, 0x20B, 0x20E, 0x1FF, 0x214):
-            self.assertEqual(self.hook(-1, wp, lp), 9)
-            self.assertEqual(self.take(), [("next", None, -1, wp, lp)])
-        for code in (0, 1, -1):   # (buttons and the wheel reach Python whatever nCode: Python checks it)
-            for wp in (n.WM_LBUTTONDOWN, n.WM_LBUTTONUP, n.WM_RBUTTONDOWN, n.WM_RBUTTONUP, n.WM_MOUSEWHEEL):
-                self.assertEqual(self.hook(code, wp, lp), 7)
-                self.assertEqual(self.take(), [("py", code, wp, lp)])
+    TAKEN = (n.WM_LBUTTONDOWN, n.WM_LBUTTONUP, n.WM_RBUTTONDOWN, n.WM_RBUTTONUP, n.WM_MOUSEWHEEL, n.WM_XBUTTONDOWN,
+             n.WM_XBUTTONUP, n.WM_MOUSEHWHEEL)   # (STUB_ALL, as built by default)
+    OTHERS = (0x200, 0x203, 0x206, 0x207, 0x208, 0x209, 0x20D, 0x1FF, 0x214, 0x20F, 0x220, 0x221, 0x0, 0xFFFFFFFF,
+              0x7FFFFFFF)   # (moves, double clicks, middle, tilt, out of range)
 
-    def test_hook_wheel_switch(self):
-        # stub_wheel: the wheel straight on (off) or to Python (on, as built); one byte, the page RX again after
-        lp = 0x123456789ABC
-        self.assertEqual(self.hook(0, n.WM_MOUSEWHEEL, lp), 7)
-        self.assertEqual(self.take(), [("py", 0, n.WM_MOUSEWHEEL, lp)])
-        self.assertTrue(n.stub_wheel(self.mem, False))
-        self.assertEqual(self.hook(0, n.WM_MOUSEWHEEL, lp), 9)
-        self.assertEqual(self.take(), [("next", None, 0, n.WM_MOUSEWHEEL, lp)])
-        self.assertEqual(self.hook(0, n.WM_LBUTTONDOWN, lp), 7)          # buttons still to Python
-        self.assertEqual(self.take(), [("py", 0, n.WM_LBUTTONDOWN, lp)])
+    def test_hook_moves_go_straight_on(self):
+        lp = self.lp
+        for wp in self.OTHERS:
+            self.assertEqual(self.hook(-1, wp, 0x123456789ABC), 9, hex(wp))   # (lParam never read)
+            self.assertEqual(self.take(), [("next", None, -1, wp, 0x123456789ABC)], hex(wp))
+            self.assertEqual(self.hook(0, wp, lp), 9, hex(wp))
+            self.assertEqual(self.take(), [("next", None, 0, wp, lp)], hex(wp))
+        for wp in self.TAKEN:   # (buttons, the wheel, Back / Forward, the tilt reach Python with nCode 0, not injected)
+            self.assertEqual(self.hook(0, wp, lp), 7)
+            self.assertEqual(self.take(), [("py", 0, wp, lp)])
+        self.assertEqual(n.STUB_ALL, sum(map(n.stub_bit, self.TAKEN)))
+
+    def test_hook_injected_and_other_codes_go_straight_on(self):
+        # what Python would only pass on: injected events (our own resent clicks / notches, other software's) and
+        # nCode != 0 (lParam not read then)
+        lp = self.lp
+        for flags in (n.LLMHF_INJECTED, n.LLMHF_LOWER_IL_INJECTED, 3, 3 | 0x10):
+            self.ll[3] = flags
+            for wp in self.TAKEN:
+                self.assertEqual(self.hook(0, wp, lp), 9, (flags, hex(wp)))
+                self.assertEqual(self.take(), [("next", None, 0, wp, lp)])
+        self.ll[3] = 0x10   # (other flag bits: still Python)
+        self.assertEqual(self.hook(0, n.WM_LBUTTONDOWN, lp), 7)
+        for code in (1, -1):
+            for wp in self.TAKEN:
+                self.assertEqual(self.hook(code, wp, 0x123456789ABC), 9)
+                self.assertEqual(self.take()[-1], ("next", None, code, wp, 0x123456789ABC))
+
+    def test_keyboard_hook_stub(self):
+        # Swipe Up / Down: Win, Tab and D (nCode 0, not injected) reach Python; any key while keys wait; the rest
+        # goes straight on
+        kb, lp, kh = self.ll, self.lp, self.khook
+        for vk in (0x5B, 0x5C, 0x09, 0x44):
+            kb[0] = vk
+            for wp in (0x100, 0x101, 0x104, 0x105):
+                self.assertEqual(kh(0, wp, lp), 5)
+                self.assertEqual(self.take(), [("kpy", 0, wp, lp)])
+        for vk in (0x41, 0x5A, 0x5D, 0x08, 0x0A, 0x43, 0x45, 0xE8, 0x15B, 0x10009):
+            kb[0] = vk
+            self.assertEqual(kh(0, 0x100, lp), 9, hex(vk))
+            self.assertEqual(self.take(), [("next", None, 0, 0x100, lp)])
+        self.kpend.value = 1   # (keys waiting: every key, in order)
+        self.assertEqual(kh(0, 0x101, lp), 5)
+        self.assertEqual(self.take(), [("kpy", 0, 0x101, lp)])
+        kb[0] = 0x5B
+        for flags in (n.LLKHF_INJECTED, n.LLKHF_LOWER_IL_INJECTED, 0x12 | 0x81):
+            kb[2] = flags
+            self.assertEqual(kh(0, 0x100, lp), 9, flags)
+            self.assertEqual(self.take(), [("next", None, 0, 0x100, lp)])
+        kb[2] = n.LLKHF_EXTENDED | n.LLKHF_UP   # (other flags: still Python)
+        self.assertEqual(kh(0, 0x101, lp), 5)
+        for code in (1, -1):
+            self.assertEqual(kh(code, 0x100, 0x123456789ABC), 9)
+        self.assertEqual(self.take()[-2:], [("next", None, 1, 0x100, 0x123456789ABC),
+                                            ("next", None, -1, 0x100, 0x123456789ABC)])
+
+    def test_hook_mask(self):
+        # stub_mask: exactly the messages whose bit is set reach Python, the others go straight on; the page RX again
+        lp = self.lp
+        for taken in ((), (n.WM_MOUSEWHEEL,), (n.WM_XBUTTONDOWN, n.WM_XBUTTONUP), (n.WM_MOUSEHWHEEL,),
+                      (n.WM_LBUTTONDOWN, n.WM_LBUTTONUP, n.WM_RBUTTONDOWN, n.WM_RBUTTONUP), self.TAKEN):
+            self.assertTrue(n.stub_mask(self.mem, sum(map(n.stub_bit, taken))))
+            for wp in self.TAKEN + self.OTHERS[:10]:
+                py = wp in taken
+                self.assertEqual(self.hook(0, wp, lp), 7 if py else 9, (taken, hex(wp)))
+                self.assertEqual(self.take(), [("py", 0, wp, lp) if py else ("next", None, 0, wp, lp)], (taken, wp))
         mbi = (ctypes.c_byte * 48)()
         k = ctypes.WinDLL("kernel32")
         k.VirtualQuery.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
         k.VirtualQuery(self.mem, mbi, 48)
         self.assertEqual(int.from_bytes(bytes(mbi)[36:40], "little"), 0x20)   # PAGE_EXECUTE_READ again
-        self.assertTrue(n.stub_wheel(self.mem, True))
-        self.assertEqual(self.hook(0, n.WM_MOUSEWHEEL, lp), 7)
-        self.assertEqual(self.take(), [("py", 0, n.WM_MOUSEWHEEL, lp)])
         with mock.patch.object(n.kernel32, "VirtualProtect", lambda *a: 0):
-            self.assertFalse(n.stub_wheel(self.mem, False))             # (couldn't: unchanged)
+            self.assertFalse(n.stub_mask(self.mem, 0))                   # (couldn't: unchanged)
         self.assertEqual(self.hook(0, n.WM_MOUSEWHEEL, lp), 7)
+
+    def test_built_with_a_mask(self):
+        hook, _proc, mem, khook = n.thunks(*self.procs[:2], self.raw, self.size, self.last, *self.procs[2:4],
+                                           self.procs[4], mask=n.stub_bit(n.WM_XBUTTONUP))
+        self.addCleanup(n.free_thunks, mem)
+        lp = self.lp
+        self.assertEqual(hook(0, n.WM_XBUTTONUP, lp), 7)
+        self.assertEqual(hook(0, n.WM_LBUTTONDOWN, lp), 9)
+        self.assertEqual(self.take(), [("py", 0, n.WM_XBUTTONUP, lp), ("next", None, 0, n.WM_LBUTTONDOWN, lp)])
+        self.ll[0] = 0x5B   # (no keyboard hook given: the keyboard stub only passes keys on)
+        self.assertEqual(khook(0, 0x100, lp), 9)
+        self.assertEqual(self.take(), [("next", None, 0, 0x100, lp)])
 
     def test_wndproc_known_move_skips_python(self):
         for flags in (0, 0x10, 0x400, 0x10 | 0x400 | 0x800):   # (move, middle down, wheel: no L/R flag)
@@ -827,7 +897,9 @@ class ThunkTest(unittest.TestCase):
         self.assertEqual(self.proc(0x77, n.WM_CLOSE, 3, -2), 13)
         self.assertEqual(self.take(), [("proc", 0x77, n.WM_CLOSE, 3, -2)])
         cases = [{"h": 6}, {"flags": n.RI_MOUSE_LEFT_DOWN}, {"flags": n.RI_MOUSE_RIGHT_UP}, {"ret": 0},
-                 {"ret": 0xFFFFFFFF}, {"type": 1}, {"flags": n.RI_MOUSE_LEFT_UP | 0x400}]
+                 {"ret": 0xFFFFFFFF}, {"type": 2}, {"type": 3}, {"flags": n.RI_MOUSE_LEFT_UP | 0x400},
+                 {"flags": n.RI_MOUSE_BUTTON_4_DOWN}, {"flags": n.RI_MOUSE_BUTTON_4_UP},
+                 {"flags": n.RI_MOUSE_BUTTON_5_DOWN}, {"flags": n.RI_MOUSE_BUTTON_5_UP | 0x400}]
         for change in cases:
             self.got.update(change)
             self.assertEqual(self.proc(0x77, n.WM_INPUT, 0, 0x4444), 13, change)
@@ -841,6 +913,18 @@ class ThunkTest(unittest.TestCase):
         self.got["flags"] = n.RI_MOUSE_LEFT_DOWN   # (its buttons still reach Python)
         self.assertEqual(self.proc(0x77, n.WM_INPUT, 0, 0x4444), 13)
         self.assertEqual(self.take(), [self.get_call(), ("proc", 0x77, n.WM_INPUT, 0, 0x4444)])
+
+    def test_wndproc_keyboard(self):
+        # (Swipe Up / Down) a keyboard's raw input reaches Python only for a Win down (it names the Win's keyboard)
+        self.got.update(type=n.RIM_TYPEKEYBOARD, h=7, flags=0)
+        for vkey, kflags, py in ((0x5B, 0, True), (0x5C, 0, True), (0x5B, 2, True), (0x5B, n.RI_KEY_BREAK, False),
+                                 (0x5C, 3, False), (0x5A, 0, False), (0x5D, 0, False), (0x09, 0, False),
+                                 (0x44, 0, False), (0, 0, False), (0xFF, 0, False)):
+            self.got.update(vkey=vkey, kflags=kflags)
+            self.assertEqual(self.proc(0x77, n.WM_INPUT, 0, 0x4444), 13 if py else 11, (vkey, kflags))
+            self.assertEqual(self.take(), [self.get_call(), ("proc" if py else "dwp", 0x77, n.WM_INPUT, 0, 0x4444)])
+        self.got.update(vkey=0x5B, kflags=0, ret=0)   # (unreadable: Python)
+        self.assertEqual(self.proc(0x77, n.WM_INPUT, 0, 0x4444), 13)
 
     def unwind(self, pc):
         # RtlVirtualUnwind as an exception or a debugger does, on a fake stack: the caller is 0x1111 at [rsp]
@@ -867,9 +951,10 @@ class ThunkTest(unittest.TestCase):
         return ctypes.c_uint64.from_address(ctx + 0xF8).value
 
     def test_wndproc_frame_unwinds(self):
-        for off, caller in ((0, 0x1111), (64, 0x1111), (84, 0x1111), (88, 0x2222), (164, 0x2222), (205, 0x2222),
-                            (262, 0x2222), (266, 0x1111)):
-            self.assertEqual(self.unwind(self.mem + off), caller, off)   # (164: return address of GetRawInputData)
+        for off, caller in ((0, 0x1111), (80, 0x1111), (100, 0x1111), (104, 0x2222), (180, 0x2222), (230, 0x2222),
+                            (277, 0x2222), (307, 0x2222), (311, 0x1111), (336, 0x1111), (408, 0x1111)):
+            self.assertEqual(self.unwind(self.mem + off), caller, off)   # (180: return address of GetRawInputData)
+        self.assertEqual(n.WNDPROC_AT, 80)
 
     def test_protect_failure_frees_the_memory(self):
         freed, real = [], n.kernel32.VirtualFree
@@ -913,7 +998,7 @@ class ThunkTest(unittest.TestCase):
                 mem = app._fast[2]
                 self.assertEqual(hooked, [py_hook, mem])                # hook re-installed with the stub
                 self.assertEqual(unhooked, [4242])
-                self.assertEqual(u.GetWindowLongPtrW(app.hwnd, n.GWLP_WNDPROC), mem + 64)
+                self.assertEqual(u.GetWindowLongPtrW(app.hwnd, n.GWLP_WNDPROC), mem + n.WNDPROC_AT)
                 app._lh.value = app._last_h = 5
                 u.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
                 u.SendMessageW.restype = ctypes.c_ssize_t
@@ -957,7 +1042,7 @@ class NoDeviceButtonTest(unittest.TestCase):
                 u = ctypes.WinDLL("user32")
                 u.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
                 u.SendMessageW.restype = ctypes.c_ssize_t
-                self.assertEqual(window_proc(app.hwnd), app._fast[2] + 64)
+                self.assertEqual(window_proc(app.hwnd), app._fast[2] + n.WNDPROC_AT)
                 u.SendMessageW(app.hwnd, n.WM_INPUT, 0, 1)
             else:
                 app._on_message(app.hwnd, n.WM_INPUT, 0, 1)
@@ -1044,14 +1129,14 @@ class FastSwitchTest(unittest.TestCase):
         mem = app._fast[2]
         self.assertEqual(self.f.procs, [py_hook, mem])             # switched now
         self.assertEqual(self.f.unhooked, [4242])
-        self.assertEqual(window_proc(app.hwnd), mem + 64)
+        self.assertEqual(window_proc(app.hwnd), mem + n.WNDPROC_AT)
         self.assertIsNone(app._fast_due)
 
     def test_unrestored_window_proc_keeps_the_stubs(self):
         # (4) SetWindowLongPtrW failing at exit: the stub page is not freed under the window
         app = self.make_app(fast=True)
         mem = app._fast[2]
-        self.assertEqual(window_proc(app.hwnd), mem + 64)
+        self.assertEqual(window_proc(app.hwnd), mem + n.WNDPROC_AT)
         freed = []
         with mock.patch.object(n.user32, "SetWindowLongPtrW", lambda *a: 0), \
                 mock.patch.object(n, "free_thunks", freed.append):
@@ -1074,7 +1159,7 @@ class FastSwitchTest(unittest.TestCase):
             settings.set("FastInput", True)                        # (the new folder's settings)
             app.folder_changed(True)
             mem = app._fast[2]
-            self.assertEqual(window_proc(app.hwnd), mem + 64)
+            self.assertEqual(window_proc(app.hwnd), mem + n.WNDPROC_AT)
             self.assertEqual(self.f.procs[-1], mem)
             self.assertEqual(self.f.unhooked, [4242])
             win.refresh_options()
@@ -1096,3 +1181,96 @@ class NativeHelpersTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InvertClicksSwapperTest(unittest.TestCase):
+    # (user's: "Add a settings option to invert mouse clicks; so you setup swipes without inverting the mouse click")
+    def swapper(self, clicks):
+        s = Swapper()
+        s.inverted, s.clicks, s.keys = {A}, clicks, {BACK: (0x11, 0x25)}
+        return s
+
+    def test_off_a_checked_mouse_s_clicks_pass_untouched(self):
+        s = self.swapper(False)
+        self.assertFalse(s.active)
+        self.assertTrue(s.picked)
+        s.raw(A, LEFT, True, 0)
+        self.assertEqual(s.hook(LEFT, True, 1), (False, []), "not even taken")
+        s.raw(A, LEFT, False, 2)
+        self.assertEqual(s.hook(LEFT, False, 3), (False, []))
+        on = self.swapper(True)
+        on.raw(A, LEFT, True, 0)
+        self.assertEqual(on.hook(LEFT, True, 1), (True, [(RIGHT, True)]), "on (the default): swapped as before")
+
+    def test_off_back_still_presses_its_keys(self):
+        results = []
+        for clicks in (True, False):
+            s = self.swapper(clicks)
+            self.assertTrue(s.side_active)
+            s.raw(A, BACK, True, 0)
+            results.append(s.hook(BACK, True, 1))
+        self.assertEqual(results[1], results[0])
+        self.assertTrue(results[1][0])
+        self.assertEqual(results[1][1], [((0x11, 0x25), True)])
+
+    def test_turned_off_mid_click_its_up_lets_go_what_its_down_pressed(self):
+        s = self.swapper(True)
+        s.raw(A, LEFT, True, 0)
+        self.assertEqual(s.hook(LEFT, True, 1), (True, [(RIGHT, True)]))
+        s.clicks = False
+        s.raw(A, LEFT, False, 2)
+        self.assertEqual(s.hook(LEFT, False, 3), (True, [(RIGHT, False)]))
+
+
+class InvertClicksTrayTest(unittest.TestCase):
+    make_app, tearDown = TrayInputTest.make_app, TrayInputTest.tearDown   # (not TrayInputTest's tests again)
+
+    def test_off_the_hook_is_there_only_for_what_still_has_work(self):
+        app = self.make_app(inverted=[A])
+        self.assertTrue(app.swapper.clicks, "on by default")
+        self.assertEqual(app._want, (True, False, False, False))
+        self.assertIs(app.set_clicks(False), False)
+        settings.forget()
+        self.assertIs(settings.get("InvertClicks"), False, "stored")
+        self.assertIsNone(app.hook, "a checked mouse with nothing to remap: no hook at all")
+        app.set_keys(BACK, (0x11, 0x25))
+        self.assertTrue(app.hook)
+        self.assertEqual(app._want, (False, False, True, False), "Back / Forward only: clicks never taken")
+        self.assertFalse(app._resync)
+        self.assertIs(app.set_clicks(True), True)
+        self.assertEqual(app._want, (True, False, True, False))
+
+    def test_a_start_reads_it_and_a_folder_switch_too(self):
+        app = self.make_app(inverted=[A], clicks=False)
+        self.assertIs(app.swapper.clicks, False)
+        self.assertIsNone(app.hook)
+        app._reload(({A}, False), set(), {}, True)   # (another settings folder's: on)
+        self.assertIs(app.swapper.clicks, True)
+        self.assertTrue(app.hook)
+
+
+class InvertClicksCheckboxTest(unittest.TestCase):
+    def test_checkbox_shows_and_sets_it(self):
+        from src import settings_window as sw
+        told = []
+        app = mock.Mock(spec=["set_clicks"])
+        app.set_clicks.side_effect = lambda on: told.append(on) or on
+        rect = ctypes.wintypes.RECT()
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"AMBIMOUSE_DATA": d}):
+            settings.forget()
+            win = sw.SettingsWindow.show(0, None, None, app)
+            try:
+                def top(cid):
+                    ctypes.windll.user32.GetWindowRect(win.controls[cid], ctypes.byref(rect))
+                    return rect.top
+                self.assertNotIn(sw.ID_CLICKS, sw.IN_BOX)
+                self.assertTrue(top(sw.ID_START_MENU) < top(sw.ID_CLICKS) < top(sw.ID_RULE_ADVANCED),
+                                "the third option row, above the line")
+                self.assertTrue(win.checked(sw.ID_CLICKS), "on by default")
+                win._check(sw.ID_CLICKS, False)                      # as the click leaves it
+                win._on_message(n.WM_COMMAND, sw.ID_CLICKS, 0)
+                self.assertEqual(told, [False])
+                self.assertFalse(win.checked(sw.ID_CLICKS))
+            finally:
+                sw.SettingsWindow.close_open()
+                settings.forget()

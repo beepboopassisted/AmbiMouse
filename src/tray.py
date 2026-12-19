@@ -6,7 +6,7 @@ from ctypes import wintypes as w
 
 from . import console, datafolder, settings, startup
 from . import native as n
-from .swapper import LEFT, RIGHT, WHEEL, Swapper
+from .swapper import BACK, FORWARD, LEFT, OTHER, RIGHT, SIDE, SWIPE_KEYS, TILT, WHEEL, WIN_KEYS, Swapper
 
 _sw = None   # the settings_window module, loaded when Settings first opens
 
@@ -42,13 +42,29 @@ RECHECK_TIMER, RECHECK_MS = 2, 1000   # held buttons of a gone mouse checked aga
 EXPIRE_TICK_MS = 50
 ID_PAUSE, ID_SETTINGS, ID_EXIT, ID_MOUSE = 1, 2, 3, 1000
 
+# the hook's messages: (button, down); a wheel's / tilt's down = its delta, Back / Forward's button = mouseData's
+# high word
 HOOK_MSGS = {n.WM_LBUTTONDOWN: (LEFT, True), n.WM_LBUTTONUP: (LEFT, False),
-             n.WM_RBUTTONDOWN: (RIGHT, True), n.WM_RBUTTONUP: (RIGHT, False), n.WM_MOUSEWHEEL: (WHEEL, None)}
+             n.WM_RBUTTONDOWN: (RIGHT, True), n.WM_RBUTTONUP: (RIGHT, False), n.WM_MOUSEWHEEL: (WHEEL, None),
+             n.WM_XBUTTONDOWN: (None, True), n.WM_XBUTTONUP: (None, False), n.WM_MOUSEHWHEEL: (TILT, None)}
+HOOK_GROUP = {n.WM_LBUTTONDOWN: 0, n.WM_LBUTTONUP: 0, n.WM_RBUTTONDOWN: 0, n.WM_RBUTTONUP: 0, n.WM_MOUSEWHEEL: 1,
+              n.WM_XBUTTONDOWN: 2, n.WM_XBUTTONUP: 2, n.WM_MOUSEHWHEEL: 3}   # (taken while: left/right, wheel,
+# Back / Forward, tilt: _sync_msgs)
+WHEEL_FLAGS = {WHEEL: n.MOUSEEVENTF_WHEEL, TILT: n.MOUSEEVENTF_HWHEEL}
+XBUTTONS = {1: BACK, 2: FORWARD}   # XBUTTON1 / XBUTTON2
 RAW_FLAGS = ((n.RI_MOUSE_LEFT_DOWN, LEFT, True), (n.RI_MOUSE_LEFT_UP, LEFT, False),
-             (n.RI_MOUSE_RIGHT_DOWN, RIGHT, True), (n.RI_MOUSE_RIGHT_UP, RIGHT, False))
+             (n.RI_MOUSE_RIGHT_DOWN, RIGHT, True), (n.RI_MOUSE_RIGHT_UP, RIGHT, False),
+             (n.RI_MOUSE_BUTTON_4_DOWN, BACK, True), (n.RI_MOUSE_BUTTON_4_UP, BACK, False),
+             (n.RI_MOUSE_BUTTON_5_DOWN, FORWARD, True), (n.RI_MOUSE_BUTTON_5_UP, FORWARD, False))
+RAW_LR, RAW_SIDE = 0xF, 0x3C0   # raw input button flags of the left/right buttons, of Back / Forward
 RAW_SIZE = ctypes.sizeof(n.RAWINPUT)
 SEND_FLAGS = {(LEFT, True): n.MOUSEEVENTF_LEFTDOWN, (LEFT, False): n.MOUSEEVENTF_LEFTUP,
-              (RIGHT, True): n.MOUSEEVENTF_RIGHTDOWN, (RIGHT, False): n.MOUSEEVENTF_RIGHTUP}
+              (RIGHT, True): n.MOUSEEVENTF_RIGHTDOWN, (RIGHT, False): n.MOUSEEVENTF_RIGHTUP,
+              (BACK, True): n.MOUSEEVENTF_XDOWN, (BACK, False): n.MOUSEEVENTF_XUP,
+              (FORWARD, True): n.MOUSEEVENTF_XDOWN, (FORWARD, False): n.MOUSEEVENTF_XUP}
+XDATA = {BACK: 1, FORWARD: 2}   # MOUSEINPUT.mouseData of a resent Back / Forward
+KEY_WATCH = frozenset(WIN_KEYS) | frozenset(SWIPE_KEYS)   # the keys the keyboard hook looks at (Swipe Up / Down)
+KEY_INJECTED = n.LLKHF_INJECTED | n.LLKHF_LOWER_IL_INJECTED
 
 
 def now_ms():
@@ -58,11 +74,10 @@ def now_ms():
 sender = None   # the Sender while the app runs (main); None = sent at once on the calling thread (tests)
 
 
-def send(events):
+def send(events):   # -> the Sender's mark of these events (sent once Sender.sent reaches it); None without a Sender
     if sender is not None:
-        sender.put(events)
-    else:
-        send_input(events)
+        return sender.put(events)
+    send_input(events)
 
 
 class Sender:
@@ -77,13 +92,14 @@ class Sender:
         self._wake.acquire()
         self._done = None      # held while the thread runs
         self.count = 0         # events given and not yet through SendInput (0: a click can pass untouched)
+        self.sent = 0          # events through SendInput so far (a put's mark is reached once they are)
         self._queue = []
         self._waiting = False
         self._closed = False
 
-    def put(self, events):
+    def put(self, events):   # -> the mark of these events: Sender.sent reaches it once they went through SendInput
         if not events:
-            return
+            return None
         with self._lock:
             if not self._closed:
                 self._queue += events
@@ -95,8 +111,9 @@ class Sender:
                 elif self._waiting:
                     self._waiting = False
                     self._wake.release()
-                return
+                return self.sent + self.count
         send_input(events)   # (closed: nobody left to send them)
+        return None
 
     def close(self, timeout=2.0):
         # what is queued still goes out (held buttons let go before the process ends)
@@ -130,25 +147,48 @@ class Sender:
                         pass
                     with lock:   # (SendInput returned: they went through the hooks, ahead of what comes next)
                         self.count -= len(batch)
+                        self.sent += len(batch)
                 else:
                     self._wake.acquire()
         finally:
             self._done.release()
 
 
+def keys_of(stored):   # the Keys setting -> Swapper.keys (tuples of key codes)
+    return {side: tuple(ks) for side, ks in stored.items()}
+
+
 def send_input(events):
+    # events: (button, down), (WHEEL, delta) or (keys, down): keys = a tuple of key codes (virtual key | scan
+    # code << 8 | extended << 16), pressed in order, let go in reverse. One SendInput: nothing gets in between
     if not events:
         return
-    arr = (n.INPUT * len(events))()
-    for i, key in enumerate(events):
-        arr[i].type = n.INPUT_MOUSE
-        if key[0] == WHEEL:   # (WHEEL, delta)
-            arr[i].mi.dwFlags = n.MOUSEEVENTF_WHEEL
-            arr[i].mi.mouseData = key[1] & 0xFFFFFFFF
+    count = sum(len(e[0]) if type(e[0]) is tuple else 1 for e in events)
+    arr = (n.INPUT * count)()
+    i = 0
+    for what, down in events:
+        if type(what) is tuple:
+            up = 0 if down else n.KEYEVENTF_KEYUP
+            for code in (what if down else reversed(what)):
+                a = arr[i]
+                a.type = n.INPUT_KEYBOARD
+                ki = a.ki
+                ki.wVk, ki.wScan = code & 0xFF, (code >> 8) & 0xFF
+                ki.dwFlags = up | (n.KEYEVENTF_EXTENDEDKEY if code >> 16 & 1 else 0)
+                ki.dwExtraInfo = MARK
+                i += 1
+            continue
+        mi = arr[i].mi   # (type 0 = INPUT_MOUSE)
+        if what in WHEEL_FLAGS:   # (WHEEL / TILT, delta)
+            mi.dwFlags = WHEEL_FLAGS[what]
+            mi.mouseData = down & 0xFFFFFFFF
         else:
-            arr[i].mi.dwFlags = SEND_FLAGS[key]
-        arr[i].mi.dwExtraInfo = MARK
-    n.user32.SendInput(len(events), arr, ctypes.sizeof(n.INPUT))
+            mi.dwFlags = SEND_FLAGS[what, down]
+            if what in XDATA:
+                mi.mouseData = XDATA[what]
+        mi.dwExtraInfo = MARK
+        i += 1
+    n.user32.SendInput(count, arr, ctypes.sizeof(n.INPUT))
 
 
 # 32x32 BGRA: mouse, blue left button, orange right (gray when paused); zlib-compressed
@@ -208,6 +248,8 @@ class TrayApp:
         self.swapper = Swapper()
         self.swapper.inverted, self.swapper.paused = settings.load()
         self.swapper.scroll = settings.set_of(settings.get("ScrollInverted"))
+        self.swapper.keys = keys_of(settings.get("Keys"))
+        self.swapper.clicks = bool(settings.get("InvertClicks"))
         self._input_failed = False   # (the warning box shows once until the menu is opened again)
         self._tracking = False       # the tray menu is open (a warning box waits until it closes)
         self._owed_box = None        # error of a warning box that waited for the menu or another box
@@ -218,6 +260,8 @@ class TrayApp:
         self.outbox = []             # resolved in the hook, waiting for WM_SEND
         self.icons = {False: make_icon(False)}   # (the paused one is drawn when first needed)
         self.hook = None
+        self.khook = None            # the keyboard hook (with keyboard raw input): only while Swipe Up / Down work
+        self.kids = {}               # raw input keyboard handle -> the mice of its device (frozenset)
         self.error = None
         self.hinst = n.kernel32.GetModuleHandleW(None)
         self._last_h = None          # raw input handle of the last move seen (moves from it return at once)
@@ -226,14 +270,27 @@ class TrayApp:
         self._rsize = w.UINT()
         self._rargs = (ctypes.byref(self._raw), ctypes.byref(self._rsize), ctypes.sizeof(n.RAWINPUTHEADER))
         self._wndproc = n.WNDPROC(self._on_message)
-        self._msgs = {k: v for k, v in HOOK_MSGS.items() if k != n.WM_MOUSEWHEEL}   # the hook's: the wheel only
-        # while it can be reversed (a swapped mouse picked, not paused; kept by _sync_input)
+        # the hook's messages (kept by _sync_input): the left/right buttons while a mouse is swapped (or one of
+        # theirs is held), the wheel only while it can be reversed, Back / Forward / the tilt while they have
+        # keys and a mouse is swapped (Back / Forward also while one is held); _want = what they were made for, _mask = their bits in the FastInput hook stub,
+        # _bmask = the raw input button flags that count (the others are moves to us)
+        self._msgs = {}
+        self._want = None
+        self._mask = self._bmask = 0
+        self._resync = False         # the input set up is due to a click in progress: checked again after input
         self._on_hook = self._make_hook()
         self._hookproc = n.HOOKPROC(self._on_hook)
+        # every key to Python (the FastInput keyboard stub reads it): keys wait for their Win's keyboard, or keys a
+        # replay gave the Sender may still be ahead (`_kflow` = their Sender mark, 0 = none: until Sender.sent reaches
+        # it, keys go out behind them)
+        self._kpend = ctypes.c_int(0)
+        self._kflow = 0
+        self._on_khook = self._make_khook()
+        self._kpy = self._khookproc = n.HOOKPROC(self._on_khook)   # (the keyboard hook: Python, or the stub)
         self._py = self._hookproc, self._wndproc   # the Python callbacks (the FastInput stubs jump to them)
         self._fast = None            # FastInput: (HOOKPROC, WNDPROC, region) of the native stubs, built on first use
         self._fast_due = None        # FastInput switch asked while a click was in progress: made at the next idle point
-        self._stub_wheel = True      # the FastInput hook stub sends the wheel to Python (as built)
+        self._stub_mask = None       # the messages the FastInput hook stub sends to Python (its mask)
         # set before CreateWindowExW: the window gets messages while being created
         self.taskbar_created = n.user32.RegisterWindowMessageW("TaskbarCreated")
         self.hwnd = self.ihwnd = None
@@ -272,6 +329,7 @@ class TrayApp:
         console.log(f"AmbiMouse {__version__} started (PID {os.getpid()}, Python {v.major}.{v.minor}.{v.micro}).")
         s = self.swapper
         console.log(f"Swapped: {', '.join(sorted(s.inverted)) or 'none'}{' (Paused)' if s.paused else ''}; "
+                    f"Remapped: {', '.join(s.keys) or 'none'}; Invert Mouse Clicks: {'on' if s.clicks else 'off'}; "
                     f"Machine-code Input: {'on' if self._fast else 'off'}.")
         if settings.get("ShowConsole"):
             console.open_console()
@@ -365,21 +423,45 @@ class TrayApp:
                 self._idone.release()
 
     # ---- input ----
+    def _sync_msgs(self):
+        # the hook takes only what can change: left/right while a mouse is swapped, the wheel while it can be
+        # reversed, Back / Forward and the tilt while they have keys and a mouse is swapped; the buttons also while
+        # one of them is held or pending (its up must still be taken). Raw input counts the same buttons (a tilt's
+        # is a move to us); the FastInput stub sends Python the same
+        s = self.swapper
+        want = (s.active or s.busy(OTHER), s.wheel_active, s.side_active or s.busy(SIDE), s.tilt_active)
+        if want != self._want:
+            self._want = want
+            msgs = self._msgs
+            msgs.clear()
+            mask = 0
+            for m, v in HOOK_MSGS.items():
+                if want[HOOK_GROUP[m]]:
+                    msgs[m] = v
+                    mask |= n.stub_bit(m)
+            self._mask = mask
+            self._bmask = (RAW_LR if want[0] else 0) | (RAW_SIDE if want[2] else 0)
+        return want
+
     def _sync_input(self):
         # hook + raw input only while there is work (`early` alone is no work: it is only a hint)
         s = self.swapper
-        busy = s.pending or s.held or self.outbox
+        if s.swipe_active or s.kpending:   # (the keyboard: Swipe Up / Down, or keys still waiting)
+            if not self.khook:
+                self._keys_on()
+        elif self.khook:
+            self._keys_off()
+        busy = s.pending or s.held or self.outbox or s.kpending
         if self._fast_due is not None and not busy:
             self.set_fast(self._fast_due)
-        wheel = s.wheel_active
-        if wheel != (n.WM_MOUSEWHEEL in self._msgs):   # (the hook sees the wheel only while it can be reversed)
-            if wheel:
-                self._msgs[n.WM_MOUSEWHEEL] = HOOK_MSGS[n.WM_MOUSEWHEEL]
-            else:
-                del self._msgs[n.WM_MOUSEWHEEL]
-        if self._fast and self._stub_wheel != wheel:
-            self._set_stub_wheel(wheel)
-        need = s.active or busy
+        lr, _wheel, side, _tilt = self._sync_msgs()
+        if self._fast and self._stub_mask != self._mask:
+            self._set_stub_mask(self._mask)
+        # work for the hook: clicks to swap, or (Invert Mouse Clicks off too) a wheel / Back / Forward / tilt to change
+        work = s.active or s.wheel_active or s.side_active or s.tilt_active
+        need = work or busy
+        # (what is taken only for a click in progress: checked again after each click / resend)
+        self._resync = bool(lr and not s.active or side and not s.side_active or need and not work)
         if need and not self.hook:
             rid = n.RAWINPUTDEVICE(1, 2, n.RIDEV_INPUTSINK | n.RIDEV_DEVNOTIFY, self.ihwnd)
             if not n.user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(rid)):
@@ -392,12 +474,13 @@ class TrayApp:
             self.hook = None
             self._remove_raw()
 
-    def _set_stub_wheel(self, on):
-        # FastInput: the hook stub's wheel test (one byte; the page made writable only for that moment). Failing
-        # to turn it on would leave reversed scrolling to nothing: then the Python callbacks take over
-        if n.stub_wheel(self._fast[2], on):
-            self._stub_wheel = on
-        elif on:
+    def _set_stub_mask(self, mask):
+        # FastInput: the hook stub's mask (the page made writable only for that moment). Failing to add a message
+        # would leave it to nothing (reversed scrolling, Back / Forward keys, swaps): then the Python callbacks
+        # take over
+        if n.stub_mask(self._fast[2], mask):
+            self._stub_mask = mask
+        elif mask & ~(self._stub_mask or 0):
             self.set_fast(False)
             settings.set("FastInput", False)
 
@@ -410,20 +493,49 @@ class TrayApp:
         self._tell_input_failed(err)
         return False
 
+    def _keys_on(self):
+        # Swipe Up / Down: keyboard raw input (it names the keyboard of each Win press) + the keyboard hook
+        from . import mice  # noqa: F401  (loaded now: not at the first Win press)
+        rid = n.RAWINPUTDEVICE(1, 6, n.RIDEV_INPUTSINK | n.RIDEV_DEVNOTIFY, self.ihwnd)
+        if not n.user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(rid)):
+            self._tell_input_failed(ctypes.get_last_error())
+            return
+        self._khook_on()
+
+    def _khook_on(self):
+        self.khook = n.user32.SetWindowsHookExW(n.WH_KEYBOARD_LL, self._khookproc, self.hinst, 0) or None
+        if not self.khook:
+            err = ctypes.get_last_error()
+            self._remove_kraw()
+            self._tell_input_failed(err)
+
+    def _keys_off(self):
+        n.user32.UnhookWindowsHookEx(self.khook)
+        self.khook = None
+        self._remove_kraw()
+
+    def _remove_kraw(self):
+        rid = n.RAWINPUTDEVICE(1, 6, n.RIDEV_REMOVE, None)
+        n.user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(rid))
+        self.kids.clear()
+        self.swapper.key_reset()
+        self._kflow = 0
+        self._kpend.value = 0
+
     def set_fast(self, on):
         # FastInput: the native stubs (x64; built on first use) or the Python callbacks; returns whether the
         # stubs are (or, once the click in progress is done, will be) in use
         if on and self._fast is None:
+            self._sync_msgs()
             try:
-                self._fast = n.thunks(*self._py, self._raw, self._rsize, self._lh) or False
+                self._fast = n.thunks(*self._py, self._raw, self._rsize, self._lh, mask=self._mask, khook=self._kpy,
+                                      kpend=self._kpend) or False
             except Exception:
                 self._fast = False
-            self._stub_wheel = True
-            if self._fast and not self.swapper.wheel_active:
-                self._set_stub_wheel(False)
+            self._stub_mask = self._mask   # (as built)
         fast = bool(on and self._fast)
         s = self.swapper
-        if self.hook and (s.pending or s.held or self.outbox):
+        if self.hook and (s.pending or s.held or self.outbox) or self.khook and s.kpending:
             self._fast_due = fast   # (re-hooking mid-click could lose its up: switched at the next idle point)
             return fast
         self._fast_due = None
@@ -432,10 +544,14 @@ class TrayApp:
         if procs[0] is self._hookproc:
             return fast
         self._hookproc, self._wndproc = procs
+        self._khookproc = self._fast[3] if fast else self._kpy
         n.user32.SetWindowLongPtrW(self.ihwnd, n.GWLP_WNDPROC, procs[1])
         if self.hook:   # (removed first: both installed at once would see an event twice)
             n.user32.UnhookWindowsHookEx(self.hook)
             self._hook_on()
+        if self.khook:
+            n.user32.UnhookWindowsHookEx(self.khook)
+            self._khook_on()
         return fast
 
     def _apply_fast(self):
@@ -469,7 +585,8 @@ class TrayApp:
         msgs, nxt, flags_at = self._msgs, n.user32.CallNextHookEx, ctypes.c_uint32.from_address
         data_at = ctypes.c_int32.from_address
         s, post, clock = self.swapper, n.user32.PostMessageW, time.monotonic
-        wheel_now = self.swapper._wheel_now
+        wheel_now, tilt_now = self.swapper._wheel_now, self.swapper._tilt_now
+        xbuttons = XBUTTONS
         injected = n.LLMHF_INJECTED | n.LLMHF_LOWER_IL_INJECTED
         put = sender.put if sender is not None else None   # (straight to the sender thread: no wait for WM_SEND)
         snd = sender
@@ -479,14 +596,20 @@ class TrayApp:
                 try:
                     if not flags_at(lparam + 12).value & injected:   # MSLLHOOKSTRUCT.flags
                         button, down = msgs[wparam]
-                        if down is None:   # (the wheel: its delta, the high word of MSLLHOOKSTRUCT.mouseData)
+                        if down is None:   # (the wheel / tilt: its delta, the high word of MSLLHOOKSTRUCT.mouseData)
                             down = data_at(lparam + 8).value >> 16
-                            # decided at once (no clock needed) unless a click before it is still pending
-                            swallow, out = s.hook(button, down, clock() * 1000.0) if s.pending else wheel_now(down)
+                            # decided at once (the wheel needs no clock; a tilt's swipe does) unless a click
+                            # before it is still pending
+                            swallow, out = s.hook(button, down, clock() * 1000.0) if s.pending else \
+                                wheel_now(down) if button == WHEEL else tilt_now(down, clock() * 1000.0)
                         else:   # (a click of an unswapped mouse passes untouched when nothing of ours is ahead)
+                            if button is None:   # (Back / Forward: XBUTTON1 / 2, the high word of mouseData)
+                                button = xbuttons.get(data_at(lparam + 8).value >> 16)
+                                if button is None:
+                                    return nxt(None, code, wparam, lparam)
                             swallow, out = s.hook(button, down, clock() * 1000.0,
                                                   not self.outbox and (snd is None or not snd.count))
-                            if not swallow and not s.active:
+                            if not swallow and self._resync:
                                 post(self.ihwnd, WM_SEND, 0, 0)   # (the window then drops what isn't needed)
                         if out:
                             if put is not None:
@@ -503,6 +626,74 @@ class TrayApp:
             return nxt(None, code, wparam, lparam)
         return hook
 
+    def _make_khook(self):
+        # the keyboard hook (Swipe Up / Down): only Win, Tab and D reach the swapper (every key while some wait for
+        # their Win's keyboard); injected keys (ours too) pass
+        s, nxt, at, post, clock = self.swapper, n.user32.CallNextHookEx, ctypes.c_uint32.from_address, \
+            n.user32.PostMessageW, time.monotonic
+        watch, injected, up, kpend = KEY_WATCH, KEY_INJECTED, n.LLKHF_UP, self._kpend
+        put = sender.put if sender is not None else None
+        snd = sender
+
+        def khook(code, wparam, lparam):
+            if code == 0:
+                try:
+                    vk = at(lparam).value   # KBDLLHOOKSTRUCT: vkCode, scanCode, flags, time, dwExtraInfo
+                    if vk in watch or s.kpending or self._kflow:
+                        flags = at(lparam + 8).value
+                        if not flags & injected:
+                            key, down = vk & 0xFF | (at(lparam + 4).value & 0xFF) << 8 | (flags & 1) << 16, not flags & up
+                            swallow, out = s.key_hook(key, down, clock() * 1000.0)
+                            if self._kflow:   # (replayed keys may still be ahead: this one goes out behind them)
+                                if snd is not None and snd.sent < self._kflow:
+                                    if not swallow:
+                                        swallow, out = True, [((key,), down)]
+                                        if down and vk in WIN_KEYS:
+                                            s.key_unread()
+                                else:
+                                    self._kflow = 0
+                            if out:
+                                if put is not None:
+                                    put(out)
+                                else:
+                                    self.outbox += out
+                                post(self.ihwnd, WM_SEND, 0, 0)
+                            kpend.value = bool(s.kpending or self._kflow)
+                            if s.kpending:
+                                self._arm_timer()
+                            if swallow:
+                                return 1
+                except Exception:
+                    self._fail()
+            return nxt(None, code, wparam, lparam)
+        return khook
+
+    def _kbd_mice(self, handle):
+        # the mice of the device a keyboard belongs to (a touchpad mouse's own keyboard part); unread = none (read
+        # again at its next Win press)
+        found = self.kids.get(handle)
+        if found is None:
+            from . import mice
+            path = mice.device_path(handle)
+            found = mice.mice_of(mice.instance_id(path)) if path else None
+            if found is None:
+                return frozenset()
+            self.kids[handle] = found
+        return found
+
+    def _on_key_raw(self, kb, handle):
+        # a Win down's raw input names its keyboard (other keys aren't needed); ours / injected (hDevice 0) skipped
+        if kb.VKey not in WIN_KEYS or kb.Flags & n.RI_KEY_BREAK or not handle or kb.ExtraInformation == MARK:
+            return
+        s = self.swapper
+        out = s.key_raw(self._kbd_mice(handle), kb.VKey, now_ms())
+        mark = send(self._take_outbox() + out)
+        if out and mark:   # (the replayed keys go out on the Sender: keys after them go behind)
+            self._kflow = mark
+        self._kpend.value = bool(s.kpending or self._kflow)
+        if not s.kpending and (not s.swipe_active or self._fast_due is not None):
+            self._sync_input()
+
     def _device(self, handle):
         if handle not in self.ids:
             from . import mice
@@ -516,12 +707,17 @@ class TrayApp:
         raw = self._raw
         self._rsize.value = RAW_SIZE
         got = n.user32.GetRawInputData(lparam, n.RID_INPUT, *self._rargs)
-        if got == 0 or got == 0xFFFFFFFF or raw.header.dwType:   # (RIM_TYPEMOUSE = 0)
+        if got == 0 or got == 0xFFFFFFFF:
+            return
+        if raw.header.dwType:   # (RIM_TYPEMOUSE = 0; a keyboard's: Swipe Up / Down)
+            if raw.header.dwType == n.RIM_TYPEKEYBOARD and self.khook:
+                self._on_key_raw(raw.keyboard, raw.header.hDevice)
             return
         m = raw.mouse
-        flags = m.usButtonFlags & 0xF
+        flags = m.usButtonFlags & self._bmask
         h = raw.header.hDevice
-        if not flags:   # (a move, or the wheel: its mouse is the last one seen, which decides the wheel)
+        if not flags:   # (a move, or the wheel: its mouse is the last one seen, which decides the wheel; also a
+            # button nobody needs now)
             if h != self._last_h and m.ulExtraInformation != MARK:
                 if not h:   # (hDevice 0 = injected, never readable: the last handle stays; the stub skips it)
                     return
@@ -543,7 +739,7 @@ class TrayApp:
             if flags & bit:
                 out += s.raw(device, button, down, tick, before)
         send(out)
-        if not s.active or self._fast_due is not None:
+        if self._resync or self._fast_due is not None:
             self._sync_input()
 
     def _devices_changed(self):
@@ -575,8 +771,14 @@ class TrayApp:
             self.timer_on = True
 
     def _on_timer(self):
-        send(self._take_outbox() + self.swapper.expire(now_ms()))
-        if not self.swapper.pending:
+        s = self.swapper
+        waited = len(s.kpending)
+        out = s.expire(now_ms())
+        mark = send(self._take_outbox() + out)
+        if mark and len(s.kpending) < waited:   # (keys that waited went out: as in _on_key_raw)
+            self._kflow = mark
+        self._kpend.value = bool(s.kpending or self._kflow)
+        if not self.swapper.pending and not self.swapper.kpending:
             n.user32.KillTimer(self.ihwnd, EXPIRE_TIMER)
             self.timer_on = False
             self._sync_input()
@@ -675,6 +877,39 @@ class TrayApp:
         s.scroll = (s.scroll | {dev}) if on else (s.scroll - {dev})
         self._sync_input()
 
+    def get_keys(self):   # for Remap Buttons: {BACK / FORWARD / SCROLL_LEFT / SCROLL_RIGHT / SWIPE_UP / SWIPE_DOWN: keys}
+        return dict(self.swapper.keys)
+
+    def set_keys(self, side, keys, text=""):
+        # keys: what `side` presses instead on the swapped mice (key codes; () = Do Nothing; None = itself again);
+        # text: how they read (the log). Returns what is in effect (None = not remapped)
+        s = self.swapper
+        self._in(self._set_keys, side, None if keys is None else tuple(keys))
+        settings.set("Keys", s.keys)
+        now = s.keys.get(side)
+        console.log(f"{side}: {'not remapped' if now is None else text or ('keys' if now else 'does nothing')}.")
+        return now
+
+    def _set_keys(self, side, keys):
+        new = dict(self.swapper.keys)   # (a new dict: never changed under the hook)
+        if keys is not None:
+            new[side] = keys
+        else:
+            new.pop(side, None)
+        self.swapper.keys = new
+        self._sync_input()
+
+    def set_clicks(self, on):
+        # Settings' Invert Mouse Clicks (user's): stored, applied on the input thread; returns what is in effect
+        self._in(self._set_clicks, bool(on))
+        settings.set("InvertClicks", self.swapper.clicks)
+        console.log(f"Invert Mouse Clicks: {'on' if self.swapper.clicks else 'off'}.")
+        return self.swapper.clicks
+
+    def _set_clicks(self, on):
+        self.swapper.clicks = on
+        self._sync_input()
+
     def _toggle_mouse(self, dev):
         s = self.swapper
         self._in(self._toggle, dev)
@@ -721,7 +956,8 @@ class TrayApp:
         console.log(f"Settings folder: {datafolder.current()} ({'its own settings' if keep_new else 'settings moved there'}).")
         if keep_new:
             settings.forget()
-            loaded = settings.load(), settings.set_of(settings.get("ScrollInverted"))
+            loaded = (settings.load(), settings.set_of(settings.get("ScrollInverted")), keys_of(settings.get("Keys")),
+                      bool(settings.get("InvertClicks")))
             self._in(self._reload, *loaded)
             self._icon(n.NIM_MODIFY)
             from . import shortcut   # (loaded: the Settings dialog is open)
@@ -732,9 +968,11 @@ class TrayApp:
         else:
             settings.write()
 
-    def _reload(self, loaded, scroll):
+    def _reload(self, loaded, scroll, keys, clicks):
         self.swapper.inverted, self.swapper.paused = loaded
         self.swapper.scroll = scroll
+        self.swapper.keys = keys
+        self.swapper.clicks = clicks
         self._apply_fast()
         self._sync_input()
 
@@ -746,6 +984,7 @@ class TrayApp:
                     self._on_raw(lparam)
                 elif msg == n.WM_INPUT_DEVICE_CHANGE:
                     self.ids.clear()
+                    self.kids.clear()
                     self._lh.value = self._last_h = None
                 elif msg == n.WM_DEVICECHANGE and wparam == n.DBT_DEVNODES_CHANGED:
                     self._devices_changed_soon()
@@ -755,7 +994,7 @@ class TrayApp:
                     return 0
                 elif msg == WM_SEND:
                     send(self._take_outbox())
-                    if not self.swapper.active or self._fast_due is not None:
+                    if self._resync or self._fast_due is not None:
                         self._sync_input()
                     return 0
                 elif msg == n.WM_TIMER and wparam == EXPIRE_TIMER:
@@ -836,9 +1075,13 @@ class TrayApp:
             if self.hook:
                 n.user32.UnhookWindowsHookEx(self.hook)
                 self.hook = None
+            if self.khook:
+                n.user32.UnhookWindowsHookEx(self.khook)
+                self.khook = None
             self._free_fast()
         finally:
             send(self._take_outbox() + self.swapper.flush())   # (held buttons let go whatever failed)
+            self._kpend.value = 0
 
     def _fail(self):
         if self.error is None:

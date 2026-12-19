@@ -19,6 +19,8 @@ ID_UPDATE = 114          # Check For Updates (bottom row, left; Close on its rig
 UPDATE_W = 128
 ID_SCROLL = 115          # Invert Scrolling... (first row, right-aligned): scroll_window
 ID_RULE_ADVANCED = 117   # the line above Show Advanced (as DisplayDesktop's), in the middle of OPTIONS_GAP
+ID_KEYS = 119            # Remap Buttons... (second row, right-aligned, under Invert Scrolling): keys_window
+ID_CLICKS = 120          # Invert Mouse Clicks (third row; setting InvertClicks): the tray app's set_clicks
 SS_ETCHEDHORZ = 0x10
 SCROLL_W = 128
 WS_CHILD, WS_VISIBLE, WS_TABSTOP, WS_DISABLED = 0x40000000, 0x10000000, 0x00010000, 0x08000000
@@ -50,7 +52,7 @@ COINIT_APARTMENTTHREADED, RPC_E_CHANGED_MODE = 0x2, -2147417850
 
 # layout units: 96-DPI pixels
 WIDTH = 340
-OPTION_ROWS = 2          # checkboxes above Show Advanced: Start With Windows, Add To Start Menu
+OPTION_ROWS = 3          # checkboxes above Show Advanced: Start With Windows, Add To Start Menu, Invert Mouse Clicks
 RULE_EXTRA = 6           # the gap widened for the line above Show Advanced (DisplayDesktop's RULE_EXTRA)
 OPTIONS_GAP = 8 + RULE_EXTRA  # from the last option row to Show Advanced (the line in its middle)
 BOX_GAP = 32             # from the top of the Show Advanced row to the box
@@ -168,6 +170,7 @@ _actctx = None
 _icon_face = None
 _update = None   # update_window, once Check For Updates was clicked
 _scroll = None   # scroll_window, once Invert Scrolling was clicked
+_keys = None     # keys_window, once Remap Buttons was clicked
 
 
 def _visual_styles():
@@ -325,7 +328,7 @@ class SettingsWindow:
 
     @classmethod
     def show(cls, icon=0, on_folder=None, on_fast=None, scroll=None):
-        # scroll: the tray app (scroll_mice / set_scroll) for Invert Scrolling
+        # scroll: the tray app (scroll_mice / set_scroll) for Invert Scrolling, (get_keys / set_keys) for Remap Buttons
         if cls.current is not None and cls.current.hwnd:
             u.ShowWindow(cls.current.hwnd, SW_SHOW)
             u.SetForegroundWindow(cls.current.hwnd)
@@ -340,7 +343,7 @@ class SettingsWindow:
 
     @classmethod
     def dialog_message(cls, msg):
-        for mod, cls_name in ((_update, "UpdateWindow"), (_scroll, "ScrollWindow")):   # (owned by Settings)
+        for mod, cls_name in ((_update, "UpdateWindow"), (_scroll, "ScrollWindow"), (_keys, "KeysWindow")):   # (owned by Settings)
             sub = mod and getattr(mod, cls_name).current
             if sub is not None and sub.hwnd and u.IsDialogMessageW(sub.hwnd, ctypes.byref(msg)):
                 return True
@@ -362,6 +365,15 @@ class SettingsWindow:
         _scroll = scroll_window
         try:
             return scroll_window.ScrollWindow.show(self.icon, self.hwnd, self.scroll)
+        except OSError:
+            return None
+
+    def remap_buttons(self):   # the Remap Buttons dialog (its module loads now)
+        global _keys
+        from . import keys_window
+        _keys = keys_window
+        try:
+            return keys_window.KeysWindow.show(self.icon, self.hwnd, self.scroll)
         except OSError:
             return None
 
@@ -435,11 +447,20 @@ class SettingsWindow:
                       cw - s(16 + SCROLL_W), s(42 - 2), s(SCROLL_W), s(28), font)
             menu_on = bool(settings.get("StartMenu"))
             self._add("BUTTON", "Add To Start Menu", WS_TABSTOP | BS_AUTOCHECKBOX | manage | start_menu_style(menu_on),
-                      ID_START_MENU, s(16), s(42 + 28), cw - s(32), s(24), font)
+                      ID_START_MENU, s(16), s(42 + 28), cw - s(32 + SCROLL_W + 8), s(24), font)
             self._check(ID_START_MENU, menu_on)
+            # Remap Buttons: on the second row, right-aligned (under Invert Scrolling)
+            self._add("BUTTON", "Remap Buttons...", WS_TABSTOP, ID_KEYS,
+                      cw - s(16 + SCROLL_W), s(42 + 28 - 2), s(SCROLL_W), s(28), font)
+            # Invert Mouse Clicks (user's: so a checked mouse can get its swipes remapped without its clicks
+            # swapped): the third row, the whole width
+            self._add("BUTTON", "Invert Mouse Clicks", WS_TABSTOP | BS_AUTOCHECKBOX, ID_CLICKS,
+                      s(16), s(42 + 56), cw - s(32), s(24), font)
+            self._check(ID_CLICKS, settings.get("InvertClicks"))
             gy = 42 + 28 * OPTION_ROWS + OPTIONS_GAP
             # a line in the middle of the gap between the last option (24 high in its 28) and Show Advanced
-            self._add("STATIC", "", SS_ETCHEDHORZ, ID_RULE_ADVANCED, s(16), s(gy - (OPTIONS_GAP + 4) // 2 - 1),
+            above = s(42 + 28 * (OPTION_ROWS - 1) + 24)   # (the bottom of the last option row's checkbox)
+            self._add("STATIC", "", SS_ETCHEDHORZ, ID_RULE_ADVANCED, s(16), above + (s(gy) - above - 2) // 2,
                       cw - s(32), 2, font)
             self._add("BUTTON", "Show Advanced", WS_TABSTOP | BS_AUTOCHECKBOX, ID_ADVANCED,
                       s(16), s(gy), cw - s(32), s(24), font)
@@ -566,11 +587,12 @@ class SettingsWindow:
     def refresh_options(self):
         self._check(ID_STARTUP, startup.enabled())
         self._check(ID_START_MENU, settings.get("StartMenu"))
+        self._check(ID_CLICKS, settings.get("InvertClicks"))
         self._check(ID_FAST, settings.get("FastInput"))
         self._check(ID_CONSOLE, console.is_open())
-        sub = _scroll and _scroll.ScrollWindow.current
-        if sub is not None and sub.hwnd:
-            sub.refresh()
+        for sub in (_scroll and _scroll.ScrollWindow.current, _keys and _keys.KeysWindow.current):
+            if sub is not None and sub.hwnd:
+                sub.refresh()
         advanced = bool(settings.get("ShowAdvanced"))
         if advanced != self.checked(ID_ADVANCED):
             self._check(ID_ADVANCED, advanced)
@@ -608,6 +630,8 @@ class SettingsWindow:
                 self.check_for_updates()
             elif cid == ID_SCROLL and code == 0:
                 self.invert_scrolling()
+            elif cid == ID_KEYS and code == 0:
+                self.remap_buttons()
             elif cid == ID_FOLDER:
                 if code == EN_CHANGE:
                     self.update_folder_buttons()
@@ -629,6 +653,14 @@ class SettingsWindow:
                 now = shortcut.set_enabled(self.checked(ID_START_MENU))
                 self._check(ID_START_MENU, now)
                 console.log(f"Add To Start Menu: {'on' if now else 'off'}.")
+            elif cid == ID_CLICKS and code == 0:
+                on = self.checked(ID_CLICKS)
+                setter = getattr(self.scroll, "set_clicks", None)   # (the tray app: applied and stored)
+                if setter is not None:
+                    on = bool(setter(on))
+                else:
+                    settings.set("InvertClicks", on)
+                self._check(ID_CLICKS, on)
             elif cid == ID_CONSOLE and code == 0:
                 on = self.checked(ID_CONSOLE)
                 now = console.set_enabled(on)
